@@ -20,6 +20,10 @@
 #   finished    -> nothing left to do
 #==============================================================================
 
+# SC2024: redirects to the log file are meant to run as the calling user, not as root
+# SC2015: 'step && step || fail ...' is used on purpose as "run the chain, report any failure"
+# shellcheck disable=SC2024,SC2015
+
 set -o nounset
 set -o pipefail
 
@@ -52,6 +56,13 @@ readonly GRAYLOG_SIDECAR_REPO_DEB="graylog-sidecar-repository_1-5_all.deb"
 readonly GRAYLOG_SIDECAR_WINDOWS_TAGS=(evaluation windows applocker powershell defender rds forwarded ssh bpa bits)
 readonly BEATS_VERSION="8.19.23"
 
+# NXLog Community Edition for Windows (optional collector of the Sidecar), taken from the
+# Chocolatey package; the SHA-256 is the one of the MSI inside the package
+readonly NXLOG_VERSION="3.2.2329"
+readonly NXLOG_PACKAGE_URL="https://community.chocolatey.org/api/v2/package/nxlog/${NXLOG_VERSION}"
+readonly NXLOG_MSI="nxlog-ce-${NXLOG_VERSION}.msi"
+readonly NXLOG_MSI_SHA256="015D546D0B1A31CF10A6DD00D36F5E17503EAF45C164F73B6E578970C08DA082"
+
 # Graylog Collector (host and Windows package)
 readonly GRAYLOG_COLLECTOR_VERSION="0.6.0"
 readonly GRAYLOG_COLLECTOR_RELEASES="https://github.com/Graylog2/collector/releases/download/${GRAYLOG_COLLECTOR_VERSION}"
@@ -75,7 +86,8 @@ readonly REQUIRED_MEMORY_GB=32
 readonly REQUIRED_OPT_GB=900
 readonly REQUIRED_VAR_GB=100
 
-readonly SCRIPT_DEPENDENCIES=(apt-utils bash-completion bind9-dnsutils btop ca-certificates curl cron dos2unix git iproute2 jq net-tools pwgen rsyslog tcpdump unzip vim)
+readonly SCRIPT_DEPENDENCIES=(apt-utils bash-completion bind9-dnsutils btop ca-certificates curl cron dos2unix
+                              git iproute2 jq net-tools pwgen rsyslog tcpdump unzip vim)
 
 # Wait loops: attempts x interval (seconds)
 readonly RETRY_ATTEMPTS=30   RETRY_INTERVAL=10      # API configuration steps, 5 minutes
@@ -1365,6 +1377,55 @@ install_graylog_collector () {
     log info "GRAYLOG COLLECTOR ENROLLED IN FLEET ${GRAYLOG_COLLECTOR_FLEET_HOST^^}"
 }
 
+# NXLog CE for Windows in ${GRAYLOG_SOURCES}/NXLog_CommunityEdition and, so that the
+# Sidecar's _install.cmd installs it together with the Sidecar, in Graylog_Sidecar.
+# The MSI comes from the Chocolatey package (a zip file) and is verified by SHA-256.
+create_nxlog_package () {
+    local nxlog_folder="${GRAYLOG_SOURCES}/NXLog_CommunityEdition" sidecar_folder="${GRAYLOG_SOURCES}/Graylog_Sidecar"
+    local work_dir readme
+
+    info "ADD NXLOG CE ${NXLOG_VERSION} TO THE WINDOWS PACKAGES"
+    work_dir=$(mktemp -d) || { fail "COULD NOT CREATE A TEMPORARY FOLDER"; return 1; }
+    TMP_PATHS+=("${work_dir}")
+
+    download "${NXLOG_PACKAGE_URL}" "${work_dir}/nxlog.nupkg" 0644 \
+        || { fail "DOWNLOAD OF THE NXLOG CE PACKAGE FAILED (${NXLOG_PACKAGE_URL})"; return 1; }
+
+    if ! unzip -joq "${work_dir}/nxlog.nupkg" "tools/${NXLOG_MSI}" -d "${work_dir}" >>"${LOG_FILE}" 2>&1
+    then
+        fail "THE NXLOG CE PACKAGE DOES NOT CONTAIN tools/${NXLOG_MSI}"
+        return 1
+    fi
+    log info "EXTRACTED ${NXLOG_MSI} FROM THE NXLOG CE PACKAGE"
+
+    # sha256sum compares case-insensitively, the published value is upper case
+    if ! sha256sum --quiet -c <<<"${NXLOG_MSI_SHA256}  ${work_dir}/${NXLOG_MSI}" >>"${LOG_FILE}" 2>&1
+    then
+        fail "CHECKSUM MISMATCH FOR ${NXLOG_MSI} (EXPECTED SHA-256 ${NXLOG_MSI_SHA256}, GOT $(sha256sum "${work_dir}/${NXLOG_MSI}" | cut -d ' ' -f 1))"
+        return 1
+    fi
+    log info "SHA-256 OF ${NXLOG_MSI} VERIFIED"
+
+    if ! sudo install -m 0644 "${work_dir}/${NXLOG_MSI}" "${nxlog_folder}/${NXLOG_MSI}" \
+        || ! sudo install -m 0644 "${work_dir}/${NXLOG_MSI}" "${sidecar_folder}/${NXLOG_MSI}"
+    then
+        fail "COULD NOT COPY ${NXLOG_MSI} TO ${nxlog_folder} AND ${sidecar_folder}"
+        return 1
+    fi
+    log info "${NXLOG_MSI} COPIED TO ${nxlog_folder} AND ${sidecar_folder}"
+
+    readme="${nxlog_folder}/README.txt"
+    printf '%s\n' "NXLog Community Edition ${NXLOG_VERSION} (${NXLOG_MSI}, SHA-256 ${NXLOG_MSI_SHA256})" \
+        "Source: ${NXLOG_PACKAGE_URL}" \
+        "Vendor: https://nxlog.co/downloads/nxlog-ce#nxlog-community-edition" \
+        "Integration instructions: https://docs.nxlog.co/integrate/graylog.html" \
+        "" \
+        "A copy of the MSI is in the Graylog_Sidecar folder: _install.cmd installs NXLog CE" \
+        "together with the Sidecar, which then runs NXLog (tag 'nxlog' in sidecar.yml)." \
+        | sudo tee "${readme}" >/dev/null && to_crlf "${readme}" \
+        || { fail "COULD NOT WRITE ${readme}"; return 1; }
+}
+
 # Windows package in ${GRAYLOG_SOURCES}/Graylog_Sidecar (SMB share "Graylog Useful Sources"):
 # Sidecar MSI, Beats standalone binaries, a ready-to-use sidecar.yml, _install.cmd/_uninstall.cmd (repository)
 create_windows_sidecar_package () {
@@ -1393,12 +1454,6 @@ create_windows_sidecar_package () {
             result=1
         fi
     done
-
-    printf '%s\n' "DOWNLOAD LOCATION: https://nxlog.co/downloads/nxlog-ce#nxlog-community-edition" \
-        "INTEGRATION INSTRUCTIONS: https://docs.nxlog.co/integrate/graylog.html" \
-        "Place the NXLog CE MSI into the Graylog_Sidecar folder to install it together with the Sidecar." \
-        | sudo tee "${GRAYLOG_SOURCES}/NXLog_CommunityEdition/README.txt" >/dev/null \
-        || fail "COULD NOT WRITE THE NXLOG README FILE"
 
     # Graylog URL, Sidecar token, vendor paths, evaluation tags; the evaluation
     # certificate is self-signed, so TLS verification is disabled
@@ -1575,6 +1630,7 @@ run_installation () {
     run_step "START ALL STREAMS" start_all_streams
     run_step "INSTALL GRAYLOG SIDECAR ON HOST" install_graylog_sidecar
     run_step "INSTALL GRAYLOG COLLECTOR ON HOST" install_graylog_collector
+    run_step "ADD NXLOG CE TO THE WINDOWS PACKAGES" create_nxlog_package
     run_step "CREATE WINDOWS SIDECAR PACKAGE" create_windows_sidecar_package
     run_step "CREATE WINDOWS COLLECTOR PACKAGE" create_windows_collector_package
 
