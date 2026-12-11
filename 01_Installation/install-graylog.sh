@@ -1425,8 +1425,6 @@ create_windows_sidecar_package () {
     #      either path separator, as packaging tools store it differently
     #   2. the MSI from the package's source repository (pinned commit)
     # NXLog_CommunityEdition always gets a README.txt: with the result, or manual instructions.
-    info "ADD NXLOG CE ${NXLOG_VERSION} TO THE SIDECAR PACKAGE"
-
     # Source 1: Chocolatey package
     if download "${NXLOG_PACKAGE_URL}" "${nxlog_package}" 0644
     then
