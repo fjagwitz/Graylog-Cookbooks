@@ -60,6 +60,11 @@ readonly BEATS_VERSION="8.19.23"
 readonly GRAYLOG_COLLECTOR_VERSION="0.6.0"
 readonly GRAYLOG_COLLECTOR_RELEASES="https://github.com/Graylog2/collector/releases/download/${GRAYLOG_COLLECTOR_VERSION}"
 readonly GRAYLOG_COLLECTOR_PORT="14401"
+# Collector lifecycle (ISO-8601 durations): offline after 5 minutes without check-in,
+# hidden in the overview after 24 hours offline, removed after 90 days offline
+readonly GRAYLOG_COLLECTOR_OFFLINE_THRESHOLD="PT5M"
+readonly GRAYLOG_COLLECTOR_VISIBILITY_THRESHOLD="PT24H"
+readonly GRAYLOG_COLLECTOR_EXPIRATION_THRESHOLD="PT2160H"
 readonly GRAYLOG_COLLECTOR_ENV="/etc/graylog/collector/enrollment.env"
 readonly GRAYLOG_COLLECTOR_FLEET_HOST="Evaluation: Graylog Host"
 readonly GRAYLOG_COLLECTOR_FLEET_WINDOWS="Evaluation: Windows Hosts"
@@ -449,7 +454,14 @@ configure_collector_ingest () {
 
     [[ ${COLLECTOR_INGEST_READY} == "true" ]] && return 0
     payload=$(jq -nc --arg host "${GRAYLOG_FQDN}" --argjson port "${GRAYLOG_COLLECTOR_PORT}" \
-        '{http: {hostname: $host, port: $port}, create_input: true}')
+        --arg offline "${GRAYLOG_COLLECTOR_OFFLINE_THRESHOLD}" \
+        --arg visibility "${GRAYLOG_COLLECTOR_VISIBILITY_THRESHOLD}" \
+        --arg expiration "${GRAYLOG_COLLECTOR_EXPIRATION_THRESHOLD}" \
+        '{http: {hostname: $host, port: $port},
+          collector_offline_threshold: $offline,
+          collector_default_visibility_threshold: $visibility,
+          collector_expiration_threshold: $expiration,
+          create_input: true}')
     gl_try "CONFIGURE GRAYLOG COLLECTOR INGEST ENDPOINT ${GRAYLOG_FQDN^^}:${GRAYLOG_COLLECTOR_PORT}" \
         PUT /collectors/config "${payload}" || return 1
     COLLECTOR_INGEST_READY="true"
