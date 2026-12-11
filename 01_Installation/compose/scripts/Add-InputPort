@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+#
+# Publishes additional input ports (TCP and UDP) through the nginx1 reverse proxy
+# to both Graylog nodes. The new nginx configuration is tested before nginx1 is
+# restarted; on error the previous configuration is restored.
+#
+# Usage:
+#   Add-InputPort 515
+#   Add-InputPort "515 516 517"
+#
+# Afterwards create a matching input in Graylog (System > Inputs).
+
+# SC2015: 'step && step || die' is used on purpose as "run the chain, stop on any failure"
+# shellcheck disable=SC2015
+
+set -o nounset
+set -o pipefail
+
+readonly GRAYLOG_PATH="/opt/graylog"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly STREAM_CONF="${GRAYLOG_PATH}/nginx1/templates/stream.conf.template"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly SCRIPT_NAME="${0##*/}"
+CLEANUP_PATHS=()
+
+# log PRIORITY MESSAGE... - syslog, tagged with script and function chain:
+#   journalctl -t GRAYLOG-HELPER          all helper script runs
+#   journalctl -t GRAYLOG-HELPER -p err   failures only
+log () {
+    local priority=${1} context="" i
+    shift
+    for (( i = 1; i < ${#FUNCNAME[@]}; i++ ))
+    do
+        case ${FUNCNAME[i]} in
+            log|info|warn|die|main) ;;
+            *) context="${FUNCNAME[i]}${context:+>${context}}" ;;
+        esac
+    done
+    logger -p "user.${priority}" -t "${LOG_TAG}" -- "[${SCRIPT_NAME}${context:+:${context}}] $*" 2>/dev/null
+    return 0
+}
+info () { echo "[INFO] - $*"; log info "$@"; }
+warn () { echo "[WARN] - $*" >&2; log warning "$@"; }
+die ()  { echo "[ERROR] - $*" >&2; log err "$@"; exit 1; }
+
+# compose ARGS... - docker compose for the stack; every call is logged with its result
+compose () {
+    local rc=0
+    sudo docker compose -f "${COMPOSE_FILE}" "$@" || rc=$?
+    if (( rc == 0 ))
+    then
+        log debug "docker compose $* - SUCCESS"
+    else
+        log err "docker compose $* - FAILED (RC ${rc})"
+    fi
+    return "${rc}"
+}
+
+# Final result of every run, also on unexpected exits; removes temporary paths
+on_exit () {
+    local rc=$?
+    (( ${#CLEANUP_PATHS[@]} == 0 )) || sudo rm -rf -- "${CLEANUP_PATHS[@]}" 2>/dev/null
+    if (( rc == 0 ))
+    then
+        log info "FINISHED SUCCESSFULLY (RUN BY ${RUN_BY})"
+    else
+        log err "FINISHED WITH ERROR (EXIT CODE ${rc}, RUN BY ${RUN_BY})"
+    fi
+}
+trap on_exit EXIT
+
+# is_published PORT - a check: the result is logged as info
+is_published () {
+    if sudo grep -qE "^[[:space:]]*-[[:space:]]*\"?${1}:${1}(/udp)?\"?[[:space:]]*$" "${COMPOSE_FILE}"
+    then
+        log info "PORT ${1} IS PUBLISHED IN ${COMPOSE_FILE}"
+        return 0
+    fi
+    log info "PORT ${1} IS NOT PUBLISHED YET"
+    return 1
+}
+
+main () {
+    local ports=${1-} port consent stamp tmp_compose tmp_stream
+    local -a valid=()
+
+    log info "STARTED BY ${RUN_BY}${*:+ (ARGUMENTS: $*)}"
+
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
+    [[ -f ${COMPOSE_FILE} && -f ${STREAM_CONF} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
+
+    while [[ -z ${ports} ]]
+    do
+        read -rp "[INPUT] - PLEASE ENTER THE PORT NUMBER(S) FOR THE NEW INPUT(S): " ports
+    done
+
+    for port in ${ports}
+    do
+        if [[ ! ${port} =~ ^[0-9]+$ ]] || (( port < 514 || port > 65535 ))
+        then
+            die "INVALID PORT '${port}' (ALLOWED: 514-65535), NOTHING CHANGED"
+        elif is_published "${port}"
+        then
+            die "PORT ${port} IS ALREADY PUBLISHED ON THIS SYSTEM, NOTHING CHANGED"
+        fi
+        valid+=("${port}")
+    done
+
+    read -rp "[INPUT] - MOVING FORWARD WILL CAUSE A SHORT SERVICE INTERRUPTION [yes]: " consent
+    [[ ${consent:-yes} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NOTHING CHANGED"; exit 0; }
+
+    sudo cp -p "${COMPOSE_FILE}" "${COMPOSE_FILE}.bak" && sudo cp -p "${STREAM_CONF}" "${STREAM_CONF}.bak" \
+        || die "COULD NOT BACK UP THE CONFIGURATION"
+
+    stamp="created by ${RUN_BY} on $(date '+%F %T')"
+    tmp_compose=$(mktemp) && tmp_stream=$(mktemp) || die "COULD NOT CREATE TEMPORARY FILES"
+    CLEANUP_PATHS+=("${tmp_compose}" "${tmp_stream}")
+
+    # Lines in the stream configuration are tagged '#::<port>' so Remove-InputPort finds them
+    sudo cat "${COMPOSE_FILE}" | PORTS="${valid[*]}" STAMP="${stamp}" awk '
+        /^[[:space:]]*# Additional Input Ports/ {
+            n = split(ENVIRON["PORTS"], p, " ")
+            for (i = 1; i <= n; i++)
+                printf "      # Input %s:%s %s\n      - %s:%s\n      - %s:%s/udp\n", p[i], p[i], ENVIRON["STAMP"], p[i], p[i], p[i], p[i]
+            found = 1
+        }
+        { print }
+        END { exit(found ? 0 : 3) }' >"${tmp_compose}" || die "MARKER '# Additional Input Ports' NOT FOUND IN ${COMPOSE_FILE}, NOTHING CHANGED"
+
+    sudo cat "${STREAM_CONF}" | PORTS="${valid[*]}" STAMP="${stamp}" awk '
+        BEGIN { n = split(ENVIRON["PORTS"], p, " ") }
+        /^# ADDITIONAL UPSTREAM ENTRY/ {
+            for (i = 1; i <= n; i++) {
+                t = "#::" p[i]
+                printf "# Upstream for Port %s %s %s\n", p[i], ENVIRON["STAMP"], t
+                printf "upstream graylog-%s { %s\n    zone graylog-%s 64k; %s\n    least_conn; %s\n", p[i], t, p[i], t, t
+                printf "    server graylog1:%s; %s\n    server graylog2:%s; %s\n} %s\n", p[i], t, p[i], t, t
+            }
+            found++
+        }
+        /^# ADDITIONAL SERVER ENTRY/ {
+            for (i = 1; i <= n; i++) {
+                t = "#::" p[i]
+                printf "# Server for Port %s %s %s\n", p[i], ENVIRON["STAMP"], t
+                printf "server { %s\n    listen %s; %s\n    listen %s udp; %s\n    proxy_pass graylog-%s; %s\n} %s\n", t, p[i], t, p[i], t, p[i], t, t
+            }
+            found++
+        }
+        { print }
+        END { exit(found == 2 ? 0 : 3) }' >"${tmp_stream}" || die "MARKERS NOT FOUND IN ${STREAM_CONF}, NOTHING CHANGED"
+
+    # cp onto the existing files keeps owner and mode
+    sudo cp "${tmp_compose}" "${COMPOSE_FILE}" && sudo cp "${tmp_stream}" "${STREAM_CONF}" \
+        || die "COULD NOT WRITE THE NEW CONFIGURATION"
+
+    # Render the templates and test the configuration in a throwaway container first
+    info "TEST NEW NGINX CONFIGURATION"
+    if ! compose run --rm --no-deps -T nginx1 nginx -t >/dev/null 2>&1 \
+        || ! compose up -d --no-deps nginx1 >/dev/null 2>&1
+    then
+        sudo cp "${COMPOSE_FILE}" "${COMPOSE_FILE}.debug"
+        sudo cp "${STREAM_CONF}" "${STREAM_CONF}.debug"
+        sudo cp -p "${COMPOSE_FILE}.bak" "${COMPOSE_FILE}"
+        sudo cp -p "${STREAM_CONF}.bak" "${STREAM_CONF}"
+        compose up -d --no-deps nginx1 >/dev/null 2>&1
+        die "THE NEW CONFIGURATION WAS REJECTED AND RESET (FAILED VERSION: ${STREAM_CONF}.debug)"
+    fi
+
+    info "SUCCESSFULLY PUBLISHED PORT(S) ${valid[*]} (BY ${RUN_BY^^}) - CREATE THE MATCHING INPUT(S) IN GRAYLOG"
+}
+
+main "$@"
