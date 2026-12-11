@@ -28,6 +28,18 @@ wait
 sudo apt purge graylog-sidecar -y 2>/dev/null >/dev/null
 wait
 
+# Graylog Collector: purging the package stops the service and removes /var/lib/graylog-collector
+# and the service user; /etc/graylog/collector/enrollment.env was written by the installer and is
+# not part of the package, so the folder is removed explicitly
+if dpkg-query -W -f='${Status}' graylog-collector 2>/dev/null | grep -q "install ok installed"
+then
+    echo "[INFO] - REMOVE GRAYLOG COLLECTOR " | logger -p user.info -e -t GRAYLOG-HELPER
+    sudo systemctl disable --now graylog-collector.service 2>/dev/null >/dev/null
+    sudo apt purge graylog-collector -y 2>/dev/null >/dev/null
+    wait
+fi
+sudo rm -rf /etc/graylog/collector /var/lib/graylog-collector 2>/dev/null
+
 #   echo "vm.max_map_count=262144" | sudo tee /etc/sysctl.d/99-opensearch.conf >/dev/null 
 #    sudo sysctl -p >/dev/null 
 

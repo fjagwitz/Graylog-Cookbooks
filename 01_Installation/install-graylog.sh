@@ -63,6 +63,14 @@ SYSTEM_REQUIREMENTS_OPT="900"
 SYSTEM_REQUIREMENTS_VAR="100"
 SYSTEM_REQUIREMENTS_OS="Ubuntu"
 
+# Graylog Collector (System > Collectors) on the evaluation host
+GRAYLOG_COLLECTOR_FLEET="Evaluation: Graylog Host"
+GRAYLOG_COLLECTOR_FLEET_ID=""
+GRAYLOG_COLLECTOR_PORT="14401"
+GRAYLOG_COLLECTOR_ENV="/etc/graylog/collector/enrollment.env"
+# The collector on this host enrolls through the local reverse proxy
+GRAYLOG_COLLECTOR_ENDPOINT="http://localhost"
+
 # Collector's Versions
 GRAYLOG_COLLECTOR_VERSION="0.6.0"
 GRAYLOG_SIDECAR_VERSION="1.5.6"
@@ -785,6 +793,235 @@ function_installGraylogSidecarOnEvaluationHost () {
     fi
 }
 
+function_insertBeforeLine () {
+    # FILE REGEX BLOCK - inserts BLOCK before the first line matching REGEX (awk ERE).
+    # Returns 1 if no line matches; the file is left untouched in that case.
+    local file=${1} regex=${2} block=${3} tmp_file rc
+
+    tmp_file=$(mktemp) || return 1
+    # Regex and block are passed through the environment: 'awk -v' would interpret backslashes
+    sudo cat "${file}" | BLOCK=${block} REGEX=${regex} awk '
+        !done && $0 ~ ENVIRON["REGEX"] { print ENVIRON["BLOCK"]; done = 1 }
+        { print }
+        END { exit(done ? 0 : 3) }' >"${tmp_file}"
+    rc=$?
+
+    if (( rc == 0 ))
+    then
+        # cp onto the existing file keeps its owner and mode
+        sudo cp "${tmp_file}" "${file}" || rc=1
+    else
+        log_error "MARKER '${regex}' NOT FOUND IN ${file}"
+    fi
+    rm -f "${tmp_file}"
+    (( rc == 0 ))
+}
+
+# Graylog Collector traffic through nginx1:
+#   - OpAMP control channel (enrollment, configuration) uses the Graylog HTTP API port at /v1/opamp
+#     and may switch to WebSocket, so the location needs the upgrade headers.
+#   - OTLP log data goes to the collector ingest input (port 14401) with mutual TLS between collector
+#     and Graylog, so nginx forwards it as plain TCP (stream) without terminating TLS.
+# Uses the same markers as scripts/Add-InputPort; lines are tagged '#::<port>' like there.
+function_publishCollectorEndpoints () {
+    local port=${GRAYLOG_COLLECTOR_PORT} nl=$'\n' result=0
+    local stream_conf="${GRAYLOG_PATH}/nginx1/templates/stream.conf.template"
+    local http_conf="${GRAYLOG_PATH}/nginx1/templates/http.conf.template"
+    local tag="#::${port}"
+
+    log_info "PUBLISH GRAYLOG COLLECTOR INGEST PORT ${port} IN ${GRAYLOG_COMPOSE}"
+    if sudo grep -qE "^[[:space:]]*- \"?${port}:${port}\"?[[:space:]]*$" "${GRAYLOG_COMPOSE_FILE}"
+    then
+        log_info "PORT ${port} IS ALREADY PUBLISHED"
+    else
+        function_insertBeforeLine "${GRAYLOG_COMPOSE_FILE}" '^[[:space:]]*# Additional Input Ports' \
+            "      # Graylog Collector Ingest (OTLP/HTTP, mTLS)${nl}      - ${port}:${port}" \
+            || { fail "COULD NOT PUBLISH PORT ${port} IN ${GRAYLOG_COMPOSE_FILE}"; result=1; }
+    fi
+
+    log_info "ADD TCP PASSTHROUGH FOR PORT ${port} TO NGINX STREAM CONFIGURATION"
+    if sudo grep -qF "upstream graylog-collector-ingest" "${stream_conf}"
+    then
+        log_info "STREAM CONFIGURATION FOR PORT ${port} ALREADY EXISTS"
+    else
+        function_insertBeforeLine "${stream_conf}" '^# ADDITIONAL UPSTREAM ENTRY' \
+"# Upstream for the Graylog Collector Ingest ${tag}
+upstream graylog-collector-ingest { ${tag}
+    zone graylog-collector-ingest 64k; ${tag}
+    least_conn; ${tag}
+    server graylog1:${port}; ${tag}
+    server graylog2:${port}; ${tag}
+} ${tag}
+" \
+        && function_insertBeforeLine "${stream_conf}" '^# ADDITIONAL SERVER ENTRY' \
+"# Server for the Graylog Collector Ingest ${tag}
+server { ${tag}
+    listen ${port}; ${tag}
+    proxy_pass graylog-collector-ingest; ${tag}
+} ${tag}" \
+        || { fail "COULD NOT ADD PORT ${port} TO ${stream_conf}"; result=1; }
+    fi
+
+    log_info "ADD OPAMP LOCATION (/v1/opamp) TO NGINX HTTP CONFIGURATION"
+    if sudo grep -qF "location /v1/opamp" "${http_conf}"
+    then
+        log_info "OPAMP LOCATION ALREADY EXISTS"
+    else
+        # shellcheck disable=SC2016 # nginx variables must be written literally
+        function_insertBeforeLine "${http_conf}" '^[[:space:]]*location /grafana[[:space:]]*[{]' \
+'  # Graylog Collector control channel (OpAMP over HTTP or WebSocket)
+  location /v1/opamp {
+    proxy_pass http://graylog-default;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+' \
+            || { fail "COULD NOT ADD THE OPAMP LOCATION TO ${http_conf}"; result=1; }
+    fi
+
+    return "${result}"
+}
+
+# following https://go2docs.graylog.org/current/getting_in_log_data/configure_collector_settings.htm
+function_configureGraylogCollector () {
+    local payload fleet_id
+
+    # Saving the settings initialises the collector CA and creates the ingest input;
+    # no collector can enroll before this has happened
+    payload=$(jq -nc --arg host "${GRAYLOG_FQDN}" --argjson port "${GRAYLOG_COLLECTOR_PORT}" \
+        '{http: {hostname: $host, port: $port}, create_input: true}')
+    gl_try "CONFIGURE GRAYLOG COLLECTOR INGEST ENDPOINT ${GRAYLOG_FQDN^^}:${GRAYLOG_COLLECTOR_PORT}" \
+        PUT /collectors/config "${payload}" || return 1
+
+    # Fleets are filtered by jq: the fleet search syntax would read 'Evaluation:' as a field name
+    if ! gl_api GET "/collectors/fleets?per_page=500" >/dev/null
+    then
+        fail "COULD NOT LIST THE COLLECTOR FLEETS (HTTP ${GL_LAST_STATUS:-000})"
+        return 1
+    fi
+    fleet_id=$(jq -r --arg name "${GRAYLOG_COLLECTOR_FLEET}" \
+        '[.elements[]? | select(.name == $name)][0].id // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
+
+    if [[ -z ${fleet_id} ]]
+    then
+        log_info "CREATE COLLECTOR FLEET ${GRAYLOG_COLLECTOR_FLEET^^}"
+        payload=$(jq -nc --arg name "${GRAYLOG_COLLECTOR_FLEET}" \
+            '{name: $name, description: "Graylog Collector on the evaluation host itself"}')
+        if ! gl_api POST /collectors/fleets "${payload}" >/dev/null
+        then
+            fail "COULD NOT CREATE THE COLLECTOR FLEET ${GRAYLOG_COLLECTOR_FLEET^^} (HTTP ${GL_LAST_STATUS:-000})"
+            return 1
+        fi
+        fleet_id=$(jq -r '.id // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
+        [[ -n ${fleet_id} ]] || { fail "NO ID RETURNED FOR COLLECTOR FLEET ${GRAYLOG_COLLECTOR_FLEET^^}"; return 1; }
+
+        # Without a source the collector enrolls but never sends a message
+        gl_try "ADD JOURNALD SOURCE TO COLLECTOR FLEET ${GRAYLOG_COLLECTOR_FLEET^^}" \
+            POST "/collectors/fleets/${fleet_id}/sources" \
+            '{"name":"Host Journal","description":"systemd journal of the Graylog evaluation host","enabled":true,"config":{"type":"journald","priority":"INFO"}}'
+    fi
+
+    GRAYLOG_COLLECTOR_FLEET_ID=${fleet_id}
+    log_info "COLLECTOR FLEET ${GRAYLOG_COLLECTOR_FLEET^^} HAS ID ${fleet_id}"
+}
+
+# following https://go2docs.graylog.org/current/getting_in_log_data/install_graylog_collector.htm
+function_installGraylogCollectorOnEvaluationHost () {
+    local repo_dir collector_deb
+
+    if dpkg-query -W -f='${Status}' graylog-collector 2>/dev/null | grep -q "install ok installed"
+    then
+        log_info "GRAYLOG COLLECTOR ALREADY INSTALLED, SKIPPING"
+        return 0
+    fi
+
+    collector_deb="graylog-collector_${GRAYLOG_COLLECTOR_VERSION}-1_$(dpkg --print-architecture).deb"
+    repo_dir=$(mktemp -d) || return 1
+    TMP_PATHS+=("${repo_dir}")
+
+    log_info "DOWNLOAD GRAYLOG COLLECTOR ${GRAYLOG_COLLECTOR_VERSION} FOR LINUX"
+    download "https://github.com/Graylog2/collector/releases/download/${GRAYLOG_COLLECTOR_VERSION}/${collector_deb}" \
+        "${repo_dir}/${collector_deb}" 0644 || return 1
+
+    # The package installs the systemd unit but does not start it
+    log_info "INSTALL GRAYLOG COLLECTOR"
+    apt_get install "${repo_dir}/${collector_deb}" || return 1
+}
+
+function_enrollGraylogCollector () {
+    local payload token attempt online=0
+
+    if [[ -z ${GRAYLOG_COLLECTOR_FLEET_ID} ]]
+    then
+        fail "NO COLLECTOR FLEET AVAILABLE, SKIPPING GRAYLOG COLLECTOR ENROLLMENT"
+        return 1
+    fi
+    if ! command -v graylog-collector >/dev/null 2>&1
+    then
+        fail "GRAYLOG COLLECTOR IS NOT INSTALLED ON THIS HOST, SKIPPING ENROLLMENT"
+        return 1
+    fi
+
+    # Short-lived, single-purpose token; the fleet it belongs to decides where the collector lands
+    log_info "CREATE ENROLLMENT TOKEN FOR FLEET ${GRAYLOG_COLLECTOR_FLEET^^}"
+    payload=$(jq -nc --arg name "evaluation-host-$(hostname -s)" --arg fleet "${GRAYLOG_COLLECTOR_FLEET_ID}" \
+        '{name: $name, fleet_id: $fleet, expires_in: "PT1H"}')
+    if ! gl_api POST /opamp/enrollment-tokens "${payload}" >/dev/null
+    then
+        fail "COULD NOT CREATE A COLLECTOR ENROLLMENT TOKEN (HTTP ${GL_LAST_STATUS:-000})"
+        return 1
+    fi
+    token=$(jq -r '.token // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
+    [[ -n ${token} ]] || { fail "NO ENROLLMENT TOKEN RETURNED"; return 1; }
+
+    # The service enrolls itself on first start, as its own user (graylog-collector), so the
+    # state in /var/lib/graylog-collector gets the right owner. systemd reads the file as root.
+    log_info "WRITE ${GRAYLOG_COLLECTOR_ENV}"
+    if ! ( umask 077 && printf 'GLC_SERVER__AUTH__ENROLLMENT_ENDPOINT=%s\nGLC_SERVER__AUTH__ENROLLMENT_TOKEN=%s\n' \
+            "${GRAYLOG_COLLECTOR_ENDPOINT}" "${token}" | sudo tee "${GRAYLOG_COLLECTOR_ENV}" >/dev/null ) \
+        || ! sudo chmod 0600 "${GRAYLOG_COLLECTOR_ENV}"
+    then
+        fail "COULD NOT WRITE ${GRAYLOG_COLLECTOR_ENV}"
+        return 1
+    fi
+    unset token
+
+    log_info "ACTIVATE AND START GRAYLOG COLLECTOR ON HOST"
+    if ! run_logged sudo systemctl enable graylog-collector.service \
+        || ! run_logged sudo systemctl restart graylog-collector.service
+    then
+        fail "GRAYLOG COLLECTOR COULD NOT BE STARTED (CHECK: sudo journalctl -u graylog-collector)"
+        return 1
+    fi
+
+    for (( attempt = 1; attempt <= RETRY_MAX_ATTEMPTS; attempt++ ))
+    do
+        online=$(gl_api GET "/collectors?per_page=500" \
+            | jq -r --arg fleet "${GRAYLOG_COLLECTOR_FLEET_ID}" \
+                '[.elements[]? | select(.fleet_id == $fleet and .status == "online")] | length' 2>/dev/null)
+        (( ${online:-0} > 0 )) && break
+        progress "WAIT FOR THE GRAYLOG COLLECTOR TO CHECK IN (${attempt}/${RETRY_MAX_ATTEMPTS})"
+        sleep "${RETRY_INTERVAL}"
+    done
+
+    if (( ${online:-0} == 0 ))
+    then
+        # The token stays in place so a restart within the hour can still enroll
+        fail "GRAYLOG COLLECTOR DID NOT CHECK IN (CHECK: sudo tail /var/lib/graylog-collector/logs/supervisor.log)"
+        return 1
+    fi
+
+    # Enrolled: the collector now authenticates with its own certificate, the token is not needed anymore
+    sudo sed -i '/^GLC_SERVER__AUTH__ENROLLMENT_TOKEN=/d' "${GRAYLOG_COLLECTOR_ENV}" \
+        || fail "COULD NOT REMOVE THE ENROLLMENT TOKEN FROM ${GRAYLOG_COLLECTOR_ENV}"
+    log_info "GRAYLOG COLLECTOR ENROLLED IN FLEET ${GRAYLOG_COLLECTOR_FLEET^^}"
+}
+
 function_setEnvValue () {
     # FILE KEY VALUE - replaces 'KEY = ""' with 'KEY = "VALUE"'
     local file=${1} key=${2} value=${3}
@@ -891,6 +1128,8 @@ function_installGraylogStack () {
 
     sudo sed -i "s|GF_SERVER_ROOT_URL: \"https://eval.graylog.local/grafana\"|GF_SERVER_ROOT_URL: \"https://${GRAYLOG_FQDN}/grafana\"|g" "${GRAYLOG_COMPOSE_FILE}" \
         || fail "COULD NOT SET THE GRAFANA ROOT URL"
+
+    run_step "PUBLISH GRAYLOG COLLECTOR ENDPOINTS IN NGINX" function_publishCollectorEndpoints
 
     log_info "CONFIGURE SAMBA CONTAINER"
     for folder in ${shared_folders}
@@ -1966,6 +2205,9 @@ function_runInstallation () {
     run_step "ENABLE GEOIP LOCATION" function_enableGeoIpLocation
     run_step "CONFIGURE SELF-MONITORING" function_configureSelfMonitoring
     run_step "START ALL STREAMS" function_startAllStreams
+    run_step "CONFIGURE GRAYLOG COLLECTOR" function_configureGraylogCollector
+    run_step "INSTALL GRAYLOG COLLECTOR ON HOST" function_installGraylogCollectorOnEvaluationHost
+    run_step "ENROLL GRAYLOG COLLECTOR ON HOST" function_enrollGraylogCollector
     run_step "ENABLE GRAYLOG SIDECAR ON HOST" function_enableGraylogSidecar
     run_step "ADD SCRIPT FOLDER TO PATH" function_addScriptRepositoryToPathVariable
     run_step "CONFIGURE TEST SYSTEM" function_configureTestSystem
