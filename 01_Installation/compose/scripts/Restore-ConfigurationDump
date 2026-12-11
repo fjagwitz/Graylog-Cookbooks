@@ -1,51 +1,84 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# This Script will restore the latest Configuration Backup from /opt/graylog/configuration_dump
+# Restores the Graylog configuration (MongoDB database "graylog") from a backup
+# created by Create-ConfigurationDump. Without an argument the latest backup is
+# used. Graylog is stopped during the restore. Log messages are not affected.
 #
-# Usage: 
-# Restore-ConfigurationDump
+# Usage:
+#   Restore-ConfigurationDump
+#   Restore-ConfigurationDump 2026-12-01_03-25-01_GRAYLOG_CONFIGURATION_BACKUP.tar.gz
 
-sudo date >/dev/null
+# SC2015: 'step && step || die' is used on purpose as "run the chain, stop on any failure"
+# shellcheck disable=SC2015
 
-GRAYLOG_PATH="/opt/graylog"
-CONFIGURATION_DIRECTORY="${GRAYLOG_PATH}/configuration"
-BACKUP_DIRECTORY="configuration_dump"
-RESTORE_DIRECTORY="${GRAYLOG_PATH}/${BACKUP_DIRECTORY}/restore"
-RESTORE_DUMP_FILE=$(ls ${GRAYLOG_PATH}/${BACKUP_DIRECTORY}/ | grep -i dump | sort -r | head -n1)
-RESTORE_DUMP_FOLDER=$(echo ${RESTORE_DIRECTORY}${GRAYLOG_PATH}/${BACKUP_DIRECTORY}/${RESTORE_DUMP_FILE} | cut -d. -f1)
-RESTORE_DIRECTORY_CONTAINER=$(echo "/configuration_dump/restore${GRAYLOG_PATH}/${BACKUP_DIRECTORY}/${RESTORE_DUMP_FILE}" | cut -d. -f1)
+set -o nounset
+set -o pipefail
 
-if [[ ${RESTORE_DUMP_FILE} == "" ]]
-then
-  echo "[ERROR] - NO BACKUP AVAILABLE, EXIT" | logger -p user.info -e -t GRAYLOG-HELPER
-  echo "[ERROR] - NO BACKUP AVAILABLE, EXIT"
-  exit
-fi
+readonly GRAYLOG_PATH="/opt/graylog"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly BACKUP_PATH="${GRAYLOG_PATH}/backup"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly WAIT_ATTEMPTS=60 WAIT_INTERVAL=10   # 10 minutes
 
-echo "[INFO] - GRAYLOG CONFIGURATION RESTORE STARTED BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - GRAYLOG CONFIGURATION RESTORE STARTED BY ${USER^^}"
+info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
+die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
+compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down mongodb1 2>/dev/null >/dev/null
-wait
+main () {
+    local archive=${1-} consent restore_dir dump_dir attempt node
+    local -a graylog_nodes
 
-sudo rm -rf ${CONFIGURATION_DIRECTORY}/*
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
+    [[ -f ${COMPOSE_FILE} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d mongodb1 2>/dev/null >/dev/null
-wait
+    if [[ -z ${archive} ]]
+    then
+        archive=$(sudo find "${BACKUP_PATH}" -maxdepth 1 -type f -name '*_GRAYLOG_CONFIGURATION_BACKUP.tar.gz' -printf '%f\n' | sort | tail -n 1)
+        [[ -n ${archive} ]] || die "NO CONFIGURATION BACKUP FOUND IN ${BACKUP_PATH}"
+    fi
+    archive=$(basename -- "${archive}")
+    sudo test -f "${BACKUP_PATH}/${archive}" || die "${BACKUP_PATH}/${archive} NOT FOUND"
 
-sudo mkdir ${RESTORE_DIRECTORY}
-sudo tar -xzf "${GRAYLOG_PATH}/${BACKUP_DIRECTORY}/${RESTORE_DUMP_FILE}" -C ${RESTORE_DIRECTORY}
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml exec mongodb1 mongorestore --host=localhost --port=27017 --dir ${RESTORE_DIRECTORY_CONTAINER} --quiet
-sudo rm -rf ${RESTORE_DIRECTORY}
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml restart mongodb1 >/dev/null 2>/dev/null
-wait
+    read -rp "[INPUT] - THE CURRENT GRAYLOG CONFIGURATION WILL BE REPLACED BY ${archive} [no]: " consent
+    [[ ${consent:-no} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NOTHING CHANGED"; exit 0; }
 
-if [[ ${USER} == "" ]]
-then
-  USER="GRAYLOG SYSTEM"
-fi
+    mapfile -t graylog_nodes < <(compose config --services 2>/dev/null | grep -E '^graylog[0-9]+$')
+    (( ${#graylog_nodes[@]} > 0 )) || die "COULD NOT READ THE SERVICES FROM ${COMPOSE_FILE}"
 
-echo "[INFO] - GRAYLOG CONFIGURATION RESTORE FINISHED BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - GRAYLOG CONFIGURATION RESTORE FINISHED BY ${USER^^}" 
+    info "GRAYLOG CONFIGURATION RESTORE OF ${archive} STARTED BY ${RUN_BY^^}"
+    restore_dir="${BACKUP_PATH}/.restore-$$"
+    sudo mkdir -p "${restore_dir}" && sudo tar -xzf "${BACKUP_PATH}/${archive}" -C "${restore_dir}" \
+        || { sudo rm -rf -- "${restore_dir}"; die "COULD NOT EXTRACT ${archive}"; }
+    # shellcheck disable=SC2064 # expand now: the variable is local to main
+    trap "sudo rm -rf -- '${restore_dir}'" EXIT
 
-exit
+    # The dump root contains the folder "graylog" (works for old archives with absolute paths, too)
+    dump_dir=$(sudo find "${restore_dir}" -type d -name graylog -printf '%h\n' | head -n 1)
+    [[ -n ${dump_dir} ]] || die "${archive} DOES NOT CONTAIN A DUMP OF THE GRAYLOG DATABASE"
+
+    compose stop "${graylog_nodes[@]}" >/dev/null 2>&1 || die "COULD NOT STOP GRAYLOG"
+    # --drop replaces each collection; only the graylog database is restored
+    if ! compose exec -T mongodb1 mongorestore --host=localhost --port=27017 --quiet --drop \
+        --nsInclude='graylog.*' --dir "/backup/${dump_dir#"${BACKUP_PATH}"/}"
+    then
+        compose start "${graylog_nodes[@]}" >/dev/null 2>&1
+        die "MONGORESTORE FAILED, GRAYLOG WAS STARTED AGAIN - THE CONFIGURATION MAY BE INCOMPLETE"
+    fi
+
+    # The first node is the leader; start the nodes one after another
+    for node in "${graylog_nodes[@]}"
+    do
+        compose start "${node}" >/dev/null 2>&1 || die "COULD NOT START ${node^^}"
+    done
+    for (( attempt = 1; attempt <= WAIT_ATTEMPTS; attempt++ ))
+    do
+        [[ $(curl -s --noproxy '*' --max-time 5 http://localhost/api/system/lbstatus 2>/dev/null) == "ALIVE" ]] && break
+        sleep "${WAIT_INTERVAL}"
+    done
+    (( attempt <= WAIT_ATTEMPTS )) || die "GRAYLOG DID NOT COME BACK WITHIN $(( WAIT_ATTEMPTS * WAIT_INTERVAL / 60 )) MINUTES"
+
+    info "GRAYLOG CONFIGURATION RESTORE FINISHED BY ${RUN_BY^^}"
+}
+
+main "$@"

@@ -1,57 +1,73 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# Usage: 
-# Reset System to Install-Ready Status: Reset-GraylogInstallation "/opt/graylog"
-GRAYLOG_PATH=$1
+# Resets the system to its state before the Graylog installation: removes the
+# stack including all data and Docker volumes, Graylog Sidecar, Graylog
+# Collector, the cron jobs and the PATH entry, then reboots.
+#
+# Usage:
+#   Reset-GraylogInstallation [GRAYLOG_PATH]     (default: /opt/graylog)
 
-sudo date >/dev/null
+set -o nounset
+set -o pipefail
 
-read -p "[INPUT] - MOVING FORWARD WILL DELETE YOUR ENTIRE GRAYLOG STACK INCLUDING CONFIGURATION AND LOG DATA AS WELL AS RESTART THE SYSTEM [no]: " CONSENT
-CONSENT=${CONSENT:-no}
+readonly GRAYLOG_PATH="${1:-/opt/graylog}"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly PATH_MARKER="# graylog-installer: helper scripts"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
 
-if [[ ${CONSENT} != "yes" ]]
-then
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, NO DATA DELETED, EXIT " | logger -p user.info -e -t GRAYLOG-HELPER
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, NO DATA DELETED, EXIT "
-    exit
-fi 
+info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
+warn () { echo "[WARN] - $*" >&2; logger -p user.warning -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
+die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
 
-if [[ ${GRAYLOG_PATH}  == "" ]]
-then
-    GRAYLOG_PATH="/opt/graylog"
-    BACKUP_SCRIPT="/etc/cron.daily/Create-ConfigurationDump"
-fi
+is_package_installed () {
+    dpkg-query -W -f='${Status}' "${1}" 2>/dev/null | grep -q "install ok installed"
+}
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down 2>/dev/null >/dev/null
-wait
+main () {
+    local consent package
 
-sudo apt purge graylog-sidecar -y 2>/dev/null >/dev/null
-wait
+    # Safety net: never wipe anything but a Graylog installation folder
+    [[ ${GRAYLOG_PATH} == /*/* && ${GRAYLOG_PATH} != *..* ]] || die "INVALID GRAYLOG PATH '${GRAYLOG_PATH}'"
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
 
-# Graylog Collector: purging the package stops the service and removes /var/lib/graylog-collector
-# and the service user; /etc/graylog/collector/enrollment.env was written by the installer and is
-# not part of the package, so the folder is removed explicitly
-if dpkg-query -W -f='${Status}' graylog-collector 2>/dev/null | grep -q "install ok installed"
-then
-    echo "[INFO] - REMOVE GRAYLOG COLLECTOR " | logger -p user.info -e -t GRAYLOG-HELPER
-    sudo systemctl disable --now graylog-collector.service 2>/dev/null >/dev/null
-    sudo apt purge graylog-collector -y 2>/dev/null >/dev/null
-    wait
-fi
-sudo rm -rf /etc/graylog/collector /var/lib/graylog-collector 2>/dev/null
+    read -rp "[INPUT] - MOVING FORWARD WILL DELETE YOUR ENTIRE GRAYLOG STACK INCLUDING CONFIGURATION AND LOG DATA AND RESTART THE SYSTEM [no]: " consent
+    [[ ${consent:-no} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NO DATA DELETED"; exit 0; }
 
-#   echo "vm.max_map_count=262144" | sudo tee /etc/sysctl.d/99-opensearch.conf >/dev/null 
-#    sudo sysctl -p >/dev/null 
+    info "RESET OF THE GRAYLOG INSTALLATION STARTED BY ${RUN_BY^^}"
 
-sudo rm -rf ${GRAYLOG_PATH} >/dev/null
-sudo rm ${BACKUP_SCRIPT}
+    # Stop the post-installation first, so it cannot run against a half-removed stack
+    sudo rm -f /etc/cron.hourly/install-graylog /etc/cron.daily/Create-ConfigurationDump
 
-grep -vwE PATH /etc/bash.bashrc | sudo tee /etc/bash.bashrc 2>/dev/null >/dev/null
-grep -vwE completion-ignore-case /etc/bash.bashrc | sudo tee /etc/bash.bashrc 2>/dev/null >/dev/null
+    if [[ -f ${COMPOSE_FILE} ]] && command -v docker >/dev/null 2>&1
+    then
+        info "REMOVE CONTAINERS AND VOLUMES"
+        # -v: the named volumes (MongoDB, journals, Grafana, Prometheus) would survive otherwise
+        sudo docker compose -f "${COMPOSE_FILE}" down -v --remove-orphans >/dev/null 2>&1 \
+            || warn "COULD NOT REMOVE ALL CONTAINERS AND VOLUMES"
+    fi
 
-echo "[INFO] - SYSTEM IS NOW CLEAN AND WILL BE RESTARTED NOW BY ${USER^^}" 
-echo "[INFO] - SYSTEM IS NOW CLEAN AND WILL BE RESTARTED NOW BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
+    for package in graylog-collector graylog-sidecar graylog-sidecar-repository
+    do
+        if is_package_installed "${package}"
+        then
+            info "REMOVE ${package^^}"
+            sudo systemctl disable --now "${package}.service" >/dev/null 2>&1
+            sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -q "${package}" >/dev/null 2>&1 \
+                || warn "COULD NOT REMOVE ${package^^}"
+        fi
+    done
+    # enrollment.env was written by the installer and is not part of the package
+    sudo rm -rf /etc/graylog/collector /var/lib/graylog-collector /etc/graylog/sidecar
 
-sudo reboot
+    info "REMOVE ${GRAYLOG_PATH}"
+    sudo rm -rf --one-file-system -- "${GRAYLOG_PATH}" || warn "COULD NOT REMOVE ${GRAYLOG_PATH} COMPLETELY"
 
-exit
+    # Remove exactly the block the installer added (marker, PATH and bind line)
+    sudo sed -i "/^${PATH_MARKER}\$/,+2d" /etc/bash.bashrc || warn "COULD NOT CLEAN UP /etc/bash.bashrc"
+
+    info "SYSTEM IS NOW CLEAN AND WILL BE RESTARTED (RESET BY ${RUN_BY^^})"
+    sudo reboot
+}
+
+main "$@"

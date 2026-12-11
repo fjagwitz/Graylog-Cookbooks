@@ -47,6 +47,8 @@ services:
       # Graylog Enterprise Forwarder Input
       - 13301:13301
       - 13302:13302
+      # Graylog Collector Ingest (OTLP/HTTP with mutual TLS, TCP only)
+      - 14401:14401
       # Additional Input Ports
     volumes:
       - "./nginx1/templates:/etc/nginx/templates:ro"

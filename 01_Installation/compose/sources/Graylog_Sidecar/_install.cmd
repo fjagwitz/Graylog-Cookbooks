@@ -1,81 +1,130 @@
 @echo off
-
-SET WORKDIR=%~dp0
-SET SIDECAR_FOLDER=%PROGRAMFILES%\Graylog\sidecar
-SET SIDECAR_YML=sidecar.yml
-
-FOR /F "delims=" %%V IN ('dir /b "%WORKDIR%*filebeat*.exe"') DO SET "FILEBEAT=%%V"
-FOR /F "delims=" %%V IN ('dir /b "%WORKDIR%*winlogbeat*.exe"') DO SET "WINLOGBEAT=%%V"
-FOR /F "delims=" %%V IN ('dir /b "%WORKDIR%*graylog*.msi"') DO SET "GRAYLOG=%%V"
-FOR /F "delims=" %%V IN ('dir /b "%WORKDIR%*nxlog-ce*.msi"') DO SET "NXLOG=%%V"
-
 ::
-:: install NXLog CE
-IF EXIST "%WORKDIR%%NXLOG%" ( echo [INFO] - INSTALL NXLOG CE 
-msiexec.exe /q ALLUSERS=2 /i "%WORKDIR%%NXLOG%" INSTALLDIR="%PROGRAMFILES%\nxlog"
-net stop nxlog >NUL 2>&1
-"%PROGRAMFILES%\nxlog\nxlog" -u >NUL 2>&1 
-) ELSE ( echo [WARN] - NXLOG INSTALLATION SKIPPED, PLEASE INSTALL MANUALLY )
-
+:: Graylog Sidecar - evaluation package installer
 ::
-:: install Graylog Sidecar
-echo [INFO] - INSTALL GRAYLOG SIDECAR
-msiexec.exe /q /i "%WORKDIR%%GRAYLOG%" 
-
+:: Installs Graylog Sidecar with the sidecar.yml prepared by the Graylog installer,
+:: replaces the bundled Beats OSS binaries by Beats standalone and optionally
+:: installs NXLog CE (place its MSI into this folder).
 ::
-:: copy sidecar configuration file into the sidecar folder
-echo [INFO] - CONNECT SIDECAR WITH YOUR GRAYLOG CLUSTER
-:: robocopy %WORKDIR% "%SIDECAR_FOLDER%" %SIDECAR_YML% /NFL /NDL /NJH /NJS >NUL 2>&1
-copy "%WORKDIR%%SIDECAR_YML%" "%SIDECAR_FOLDER%\%SIDECAR_YML%" >NUL
-
+:: Usage: right-click > "Run as administrator", or from an elevated prompt:
+::        _install.cmd [/quiet]      /quiet: no pause, no notepad at the end
 ::
-:: copy filebeat standalone into the sidecar folder
-:: copy winlogbeat standalone into the sidecar folder
+setlocal EnableExtensions
 
-echo [INFO] - REPLACE BEATS OSS BY BEATS STANDALONE
-:: robocopy %WORKDIR% "%SIDECAR_FOLDER%" %FILEBEAT% /NFL /NDL /NJH /NJS >NUL 2>&1
-:: robocopy %WORKDIR% "%SIDECAR_FOLDER%" %WINLOGBEAT% /NFL /NDL /NJH /NJS >NUL 2>&1
-copy "%WORKDIR%%FILEBEAT%" "%SIDECAR_FOLDER%\%FILEBEAT%" >NUL
-copy "%WORKDIR%%WINLOGBEAT%" "%SIDECAR_FOLDER%\%WINLOGBEAT%" >NUL
+set "WORKDIR=%~dp0"
+set "SIDECAR_FOLDER=%ProgramFiles%\Graylog\sidecar"
+set "SIDECAR_YML=sidecar.yml"
+set "SIDECAR_SERVICE=graylog-sidecar"
+set "QUIET="
+if /i "%~1"=="/quiet" set "QUIET=1"
+set "RC=0"
 
-::
-:: check for DNS Server role installed on the system
-:: enable dns etw-logging on system level
-echo [INFO] - RUN DNS SERVICE AVAILABILITY CHECK
-SET DNS="powershell (Get-WindowsFeature -Name DNS).InstallState"
-FOR /F "tokens=*" %%V IN (' %DNS% ') DO SET DNSSERVER=%%V
-
-:: enable dns etw-logging on system level
-:: wevtutil sl Microsoft-Windows-DNSServer/Analytical /Enabled:true /quiet
-IF %DNSSERVER%==Installed (
-echo.
-echo.
-echo 	To activate DNS Logging on this System, follow the instructions on 
-echo 	https://learn.microsoft.com/en-us/windows-server/networking/dns/dns-logging-and-diagnostics
-echo.
-echo 	In case you are more the TL;DR type of Admin, just type the command below into your console:  
-echo.
-echo 	wevtutil sl Microsoft-Windows-DNSServer/Analytical /Enabled:true /quiet
-echo.
-echo.  
+:: ---------------------------------------------------------------------------
+:: Prerequisites
+net session >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] - PLEASE RUN THIS SCRIPT AS ADMINISTRATOR
+    set "RC=1" & goto :end
 )
 
-::
-:: enable and start graylog-sidecar as a system service
-"%PROGRAMFILES%\Graylog\sidecar\graylog-sidecar.exe" -service start
+if not exist "%WORKDIR%%SIDECAR_YML%" (
+    echo [ERROR] - %SIDECAR_YML% NOT FOUND IN %WORKDIR%
+    set "RC=1" & goto :end
+)
 
-SET SIDECAR="sc query graylog-sidecar | FIND /C "RUNNING""
-FOR /F "tokens=*" %%V IN (' %SIDECAR% ') DO SET SIDECARCONNECTION=%%V
-if %SIDECARCONNECTION%==1 echo [INFO] - SIDECAR SUCCESSFULLY CONNECTED TO YOUR GRAYLOG CLUSTER
+set "SIDECAR_MSI="
+for %%F in ("%WORKDIR%graylog-sidecar-*.msi") do set "SIDECAR_MSI=%%~fF"
+if not defined SIDECAR_MSI (
+    echo [ERROR] - NO GRAYLOG SIDECAR MSI FOUND IN %WORKDIR%
+    set "RC=1" & goto :end
+)
 
-echo [WARN] - CONFIGURED TLS CONNECTION WITHOUT CERTIFICATE VALIDATION
-echo [WARN] - CONIFGURING TLS IN A SECURE WAY NEEDS MANUAL INTERACTION
-echo [WARN] - REVIEW SIDECAR.YML FILE IN THE SIDECAR FOLDER (%SIDECAR_FOLDER%)
-echo [WARN] - SIDECAR.YML WILL BE OPENED AFTER QUITTING, YOU CAN CLOSE IT IF YOU DON'T NEED TO MAKE CHANGES
-echo [INFO] -  SUCCESSFULLY DONE - TO QUIT PRESS ENTER
+set "NXLOG_MSI="
+for %%F in ("%WORKDIR%nxlog-ce*.msi") do set "NXLOG_MSI=%%~fF"
 
-pause >NUL 2>&1
+:: ---------------------------------------------------------------------------
+:: NXLog CE (optional) - the Sidecar runs it, so its own service is removed
+if defined NXLOG_MSI (
+    echo [INFO] - INSTALL NXLOG CE
+    msiexec.exe /i "%NXLOG_MSI%" /qn /norestart ALLUSERS=2 INSTALLDIR="%ProgramFiles%\nxlog"
+    if errorlevel 1 (
+        echo [WARN] - NXLOG CE INSTALLATION FAILED, PLEASE INSTALL IT MANUALLY
+    ) else (
+        net stop nxlog >nul 2>&1
+        "%ProgramFiles%\nxlog\nxlog.exe" -u >nul 2>&1
+    )
+) else (
+    echo [INFO] - NO NXLOG CE MSI FOUND, SKIPPING NXLOG CE
+)
 
-start notepad %SIDECAR_FOLDER%\%SIDECAR_YML%
+:: ---------------------------------------------------------------------------
+:: Graylog Sidecar - the MSI registers the service but does not start it
+echo [INFO] - INSTALL GRAYLOG SIDECAR
+msiexec.exe /i "%SIDECAR_MSI%" /qn /norestart
+if errorlevel 3011 goto :msi_failed
+if errorlevel 3010 (
+    echo [WARN] - A REBOOT IS REQUIRED TO COMPLETE THE INSTALLATION
+    goto :msi_done
+)
+if errorlevel 1 goto :msi_failed
+goto :msi_done
+:msi_failed
+echo [ERROR] - GRAYLOG SIDECAR INSTALLATION FAILED
+echo [ERROR] - FOR DETAILS RUN: msiexec /i "%SIDECAR_MSI%" /l*v "%TEMP%\graylog-sidecar-install.log"
+set "RC=1" & goto :end
+:msi_done
 
-exit
+:: A running Sidecar (re-installation) locks its files
+net stop %SIDECAR_SERVICE% >nul 2>&1
+
+echo [INFO] - CONNECT SIDECAR WITH YOUR GRAYLOG CLUSTER
+copy /y "%WORKDIR%%SIDECAR_YML%" "%SIDECAR_FOLDER%\%SIDECAR_YML%" >nul
+if errorlevel 1 (
+    echo [ERROR] - COULD NOT COPY %SIDECAR_YML% TO %SIDECAR_FOLDER%
+    set "RC=1" & goto :end
+)
+
+echo [INFO] - REPLACE BEATS OSS BY BEATS STANDALONE
+for %%B in (filebeat winlogbeat) do (
+    if exist "%WORKDIR%%%B.exe" (
+        copy /y "%WORKDIR%%%B.exe" "%SIDECAR_FOLDER%\%%B.exe" >nul || echo [WARN] - COULD NOT REPLACE %%B.exe
+    ) else (
+        echo [WARN] - %%B.exe NOT FOUND, KEEPING THE BINARY SHIPPED WITH THE SIDECAR
+    )
+)
+
+:: ---------------------------------------------------------------------------
+:: DNS Server role: analytical logging has to be enabled manually
+powershell.exe -NoProfile -NonInteractive -Command "if ((Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) -and (Get-WindowsFeature -Name DNS).Installed) { exit 0 } else { exit 1 }" >nul 2>&1
+if not errorlevel 1 (
+    echo.
+    echo     THIS SYSTEM RUNS THE DNS SERVER ROLE. TO ACTIVATE DNS LOGGING FOLLOW
+    echo     https://learn.microsoft.com/en-us/windows-server/networking/dns/dns-logging-and-diagnostics
+    echo     OR RUN:  wevtutil sl Microsoft-Windows-DNSServer/Analytical /Enabled:true /quiet
+    echo.
+)
+
+:: ---------------------------------------------------------------------------
+:: Start the Sidecar service
+echo [INFO] - START GRAYLOG SIDECAR SERVICE
+sc.exe config %SIDECAR_SERVICE% start= auto >nul 2>&1
+net start %SIDECAR_SERVICE% >nul 2>&1
+sc.exe query %SIDECAR_SERVICE% | find "RUNNING" >nul
+if errorlevel 1 (
+    echo [ERROR] - GRAYLOG SIDECAR IS NOT RUNNING, CHECK "%SIDECAR_FOLDER%\logs"
+    set "RC=1" & goto :end
+)
+echo [INFO] - GRAYLOG SIDECAR IS RUNNING AND CONNECTS TO YOUR GRAYLOG CLUSTER
+
+echo [WARN] - TLS IS USED WITHOUT CERTIFICATE VALIDATION (tls_skip_verify: true)
+echo [WARN] - ONCE A TRUSTED CERTIFICATE IS IN PLACE, SET tls_skip_verify: false IN
+echo [WARN] - "%SIDECAR_FOLDER%\%SIDECAR_YML%" AND RESTART THE SERVICE (net stop/start %SIDECAR_SERVICE%)
+
+:end
+if "%RC%"=="0" (echo [INFO] - SUCCESSFULLY DONE) else (echo [ERROR] - INSTALLATION FAILED)
+if not defined QUIET (
+    echo [INFO] - PRESS ANY KEY TO QUIT
+    pause >nul
+    if "%RC%"=="0" start "" notepad.exe "%SIDECAR_FOLDER%\%SIDECAR_YML%"
+)
+endlocal & exit /b %RC%

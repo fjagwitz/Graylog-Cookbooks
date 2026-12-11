@@ -18,11 +18,11 @@ Depending on your setup, you might want to add hypervisor-specific guest tools a
 
 ## Install Graylog
 
-**Before** you start, make a **Snapshot** of your Ubuntu machine; the Installation Script contains practically **no error handling**; in case it breaks at some point you can **revert** the machine to the initial state and restart the Installation Script.
+**Before** you start, make a **Snapshot** of your Ubuntu machine. The Installation Script stops on fatal errors and lists all non-fatal ones at the end (details in `~/graylog-installer.log` and `journalctl -t GRAYLOG-INSTALLER`). If it breaks, run it again to remove the traces of the failed installation, or **revert** the machine to the snapshot.
 
 Get it from here:
 
-    curl -sO https://raw.githubusercontent.com/fjagwitz/Graylog-Cookbooks/refs/heads/Graylog-7.2.2/01_Installation/install-graylog.sh && chmod +x install-graylog.sh && ./install-graylog.sh
+    curl -sO https://raw.githubusercontent.com/fjagwitz/Graylog-Cookbooks/refs/heads/Graylog-7.2/01_Installation/install-graylog.sh && bash install-graylog.sh
 
 The system is accessible via
 
@@ -45,7 +45,7 @@ The installation script will create a few folders and populate these with helpfu
                 |
                 |--docker-compose.yaml
                 |--graylog.env
-                |--opensearch.env
+                |--datanode.env
                 |--.env
                 |--your_graylog_credentials.txt
                 |
@@ -126,4 +126,28 @@ The installation script will create a few folders and populate these with helpfu
 - **/notifications** _(must be owned by the user:group with the id 1100)_: this folder contains scripts being used when the "SCRIPT NOTIFICATION" feature (Enterprise) is tested.
 - [**/prometheus**](https://github.com/fjagwitz/Graylog-Cookbooks/tree/Graylog-7.2/01_Installation/compose/prometheus): this folder contains configuration data to get metrics from Graylog to Grafana.
 - **/samba**: this folder contains the configuration data for Samba, giving access to Graylog via SMB/CIFS
-- [**/sources**](https://github.com/fjagwitz/Graylog-Cookbooks/tree/Graylog-7.2/01_Installation/compose/sources): this folder contains sources that help you getting started with Graylog
+- [**/sources**](https://github.com/fjagwitz/Graylog-Cookbooks/tree/Graylog-7.2/01_Installation/compose/sources): this folder contains sources that help you getting started with Graylog. It is shared via Samba as **Graylog Useful Sources** (credentials are the same as for the WebUI).
+
+## Windows Packages
+
+The installer prepares two ready-to-use packages in `\\<fqdn>\Graylog Useful Sources`. Run the scripts as Administrator (right-click > _Run as administrator_); both accept `/quiet` for unattended use.
+
+| Folder | Contents | Result |
+|---|---|---|
+| **Graylog_Sidecar** | Sidecar MSI, `sidecar.yml` (server URL, API token, evaluation tags), Filebeat/Winlogbeat standalone, optional NXLog CE MSI | `_install.cmd` installs and starts the Sidecar; it picks up the Windows configurations of the content packs. `_uninstall.cmd` removes it (and NXLog CE). |
+| **Graylog_Collector** | Collector MSI (SHA-256 verified), `collector-enrollment.conf` (endpoint and enrollment token) | `_install.cmd` installs the Collector unattended and enrolls it in the fleet **Evaluation: Windows Hosts** (Windows Event Log). `_uninstall.cmd` removes it including its enrollment state. |
+
+Both packages use TLS without certificate verification, because the evaluation certificate is self-signed. Once a trusted certificate is in place, set `tls_skip_verify: false` in `sidecar.yml` and empty `ENROLLINSECURETLS` in `collector-enrollment.conf`. The Collector enrollment token is valid for 30 days; create a new one under _System > Collectors_ if needed. Both files contain secrets: keep the share restricted.
+
+The Graylog host itself runs both agents as well: the Sidecar (tag `sidecar-self-monitoring`) and the Collector (fleet **Evaluation: Graylog Host**, systemd journal).
+
+## Helper Scripts
+
+The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
+
+- **Add-InputPort** / **Remove-InputPort** `"515 516"`: publish or remove additional input ports (TCP and UDP) through nginx; the new configuration is tested before it is activated.
+- **Create-ConfigurationDump**: backs up the stack files and the MongoDB configuration to `/opt/graylog/backup` (runs daily, keeps 14 backups).
+- **Restore-ConfigurationDump** `[archive]`: restores the latest (or the given) configuration backup.
+- **Clear-GraylogDatabase**: deletes all log messages, keeps the configuration.
+- **Update-GraylogContainers**: updates the Graylog containers node by node.
+- **Reset-GraylogInstallation**: removes the complete installation and reboots.

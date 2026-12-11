@@ -1,80 +1,92 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# expected Values: 
-# 1.) Input Port
-# 
-# Usage: 
-# Remove a single Input Port: Remove-InputPort 515
-# Remove multiple Input Ports: Remove-InputPort "515 516 517"
+# Removes input ports that were published with Add-InputPort. Ports of the
+# standard evaluation setup are not touched. The new nginx configuration is
+# tested before nginx1 is restarted; on error the previous one is restored.
+#
+# Usage:
+#   Remove-InputPort 515
+#   Remove-InputPort "515 516 517"
 
-sudo date >/dev/null
+# SC2015: 'step && step || die' is used on purpose as "run the chain, stop on any failure"
+# shellcheck disable=SC2015
 
-read -p "[INPUT] - MOVING FORWARD WILL CAUSE A SHORT SERVICE INTERRUPTION [yes]: " CONSENT
-CONSENT=${CONSENT:-yes}
+set -o nounset
+set -o pipefail
 
-if [[ ${CONSENT} != "yes" ]]
-then
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, EXIT " | logger -p user.info -e -t GRAYLOG-HELPER
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, EXIT "
-    exit
-fi 
+readonly GRAYLOG_PATH="/opt/graylog"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly STREAM_CONF="${GRAYLOG_PATH}/nginx1/templates/stream.conf.template"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
 
-GRAYLOG_PATH="/opt/graylog"
-COMPOSE_FILE=${GRAYLOG_PATH}/docker-compose.yaml
-STREAM_CONF=${GRAYLOG_PATH}/nginx1/stream.conf
-INPUT_PORT="${1}"
+info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
+die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
+compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
 
-while [[ ${INPUT_PORT} == "" ]]
-do
-    read -p "[INPUT] - PLEASE DEFINE THE PORT NUMBER(S) OF THE INPUT YOU WANT TO DELETE: " INPUT_PORT
-done
+main () {
+    local ports=${1-} port consent tmp_compose tmp_stream
+    local -a valid=()
 
-sudo cp ${COMPOSE_FILE} ${COMPOSE_FILE}.bak
-sudo cp ${STREAM_CONF} ${STREAM_CONF}.bak
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
+    [[ -f ${COMPOSE_FILE} && -f ${STREAM_CONF} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
 
-for PORT in ${INPUT_PORT}
-do
-    CHECK_INPUT_PORT=$(grep -ow ${PORT}:${PORT}/udp ${COMPOSE_FILE})
+    while [[ -z ${ports} ]]
+    do
+        read -rp "[INPUT] - PLEASE ENTER THE PORT NUMBER(S) OF THE INPUT(S) TO REMOVE: " ports
+    done
 
-    if [[ "${CHECK_INPUT_PORT}" == "${PORT}:${PORT}/udp" ]]
+    for port in ${ports}
+    do
+        [[ ${port} =~ ^[0-9]+$ ]] || die "INVALID PORT '${port}', NOTHING CHANGED"
+        # Only ports added by Add-InputPort carry the '#::<port>' tag
+        sudo grep -qE "#::${port}[[:space:]]*$" "${STREAM_CONF}" \
+            || die "PORT ${port} WAS NOT PUBLISHED WITH Add-InputPort, NOTHING CHANGED"
+        valid+=("${port}")
+    done
+
+    read -rp "[INPUT] - MOVING FORWARD WILL CAUSE A SHORT SERVICE INTERRUPTION [yes]: " consent
+    [[ ${consent:-yes} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NOTHING CHANGED"; exit 0; }
+
+    sudo cp -p "${COMPOSE_FILE}" "${COMPOSE_FILE}.bak" && sudo cp -p "${STREAM_CONF}" "${STREAM_CONF}.bak" \
+        || die "COULD NOT BACK UP THE CONFIGURATION"
+
+    tmp_compose=$(mktemp) && tmp_stream=$(mktemp) || die "COULD NOT CREATE TEMPORARY FILES"
+    # shellcheck disable=SC2064 # expand now: the variables are local to main
+    trap "rm -f -- '${tmp_compose}' '${tmp_stream}'" EXIT
+
+    # Filter into temporary files: reading and writing the same file in one pipe truncates it
+    # Comment "# Input 515:515 created by ..." and the mappings "- 515:515" / "- 515:515/udp"
+    sudo cat "${COMPOSE_FILE}" | PORTS="${valid[*]}" awk '
+        BEGIN { n = split(ENVIRON["PORTS"], p, " "); for (i = 1; i <= n; i++) drop[p[i]] = 1 }
+        match($0, /^[[:space:]]*# Input [0-9]+:/) || match($0, /^[[:space:]]*-[[:space:]]*"?[0-9]+:/) {
+            port = substr($0, RSTART, RLENGTH)
+            gsub(/[^0-9]/, "", port)
+            if (port in drop) next
+        }
+        { print }' >"${tmp_compose}" || die "COULD NOT PROCESS ${COMPOSE_FILE}, NOTHING CHANGED"
+
+    sudo cat "${STREAM_CONF}" | PORTS="${valid[*]}" awk '
+        BEGIN { n = split(ENVIRON["PORTS"], p, " "); for (i = 1; i <= n; i++) drop["#::" p[i]] = 1 }
+        { tag = $NF; if (tag in drop) next; print }' >"${tmp_stream}" \
+        || die "COULD NOT PROCESS ${STREAM_CONF}, NOTHING CHANGED"
+
+    sudo cp "${tmp_compose}" "${COMPOSE_FILE}" && sudo cp "${tmp_stream}" "${STREAM_CONF}" \
+        || die "COULD NOT WRITE THE NEW CONFIGURATION"
+
+    info "TEST NEW NGINX CONFIGURATION"
+    if ! compose run --rm --no-deps -T nginx1 nginx -t >/dev/null 2>&1 \
+        || ! compose up -d --no-deps nginx1 >/dev/null 2>&1
     then
-        echo "[INFO] - REMOVING INPUT ON PORT ${PORT} "
-        echo "[INFO] - REMOVING INPUT ON PORT ${PORT} " | logger -p user.info -e -t GRAYLOG-HELPER
-
-        grep -vwE ${PORT}:${PORT} ${COMPOSE_FILE} | sudo tee ${COMPOSE_FILE} 2>/dev/null >/dev/null
-        wait
-        grep -vwE ::${PORT} ${STREAM_CONF} | sudo tee ${STREAM_CONF} 2>/dev/null >/dev/null
-        wait
-        grep -vwE ::${PORT} ${STREAM_CONF} | sudo tee ${STREAM_CONF} 2>/dev/null >/dev/null
-    else
-        echo "[INFO] - PORT ${PORT} HAS NOT BEEN PUBLISHED ON THIS SYSTEM" 
-        echo "[INFO] - PORT ${PORT} HAS NOT BEEN PUBLISHED ON THIS SYSTEM" | logger -p user.info -e -t GRAYLOG-HELPER
-        exit
+        sudo cp "${COMPOSE_FILE}" "${COMPOSE_FILE}.debug"
+        sudo cp "${STREAM_CONF}" "${STREAM_CONF}.debug"
+        sudo cp -p "${COMPOSE_FILE}.bak" "${COMPOSE_FILE}"
+        sudo cp -p "${STREAM_CONF}.bak" "${STREAM_CONF}"
+        compose up -d --no-deps nginx1 >/dev/null 2>&1
+        die "THE NEW CONFIGURATION WAS REJECTED AND RESET (FAILED VERSION: ${STREAM_CONF}.debug)"
     fi
-done
 
-echo "[INFO] - RESTART REVERSE PROXY CONTAINER NGINX1 " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down nginx1 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d nginx1 2>/dev/null >/dev/null
-wait
-ERROR_RESTART=$(sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml logs nginx1 | tail -n10 | grep -ow emerg | tail -n1)
+    info "SUCCESSFULLY REMOVED PORT(S) ${valid[*]} (BY ${RUN_BY^^}) - REMOVE THE MATCHING INPUT(S) IN GRAYLOG"
+}
 
-if [[ ${ERROR_RESTART} == "emerg" ]]
-then
-    echo $(date) | sudo tee -a ${COMPOSE_FILE} 2>/dev/null
-    echo $(date) | sudo tee -a ${STREAM_CONF} 2>/dev/null
-    sudo cp ${COMPOSE_FILE} ${COMPOSE_FILE}.debug
-    sudo cp ${STREAM_CONF} ${STREAM_CONF}.debug
-    sudo cp ${COMPOSE_FILE}.bak ${COMPOSE_FILE}
-    sudo cp ${STREAM_CONF}.bak ${STREAM_CONF}
-
-    sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down nginx1 2>/dev/null >/dev/null
-    sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d nginx1 2>/dev/null >/dev/null
-
-    echo "[INFO] - AN ERROR OCCURED DURING THE CONFIGURATION, SYSTEM WAS RESET TO STANDARD VALUES"
-    echo "[INFO] - AN ERROR OCCURED DURING THE CONFIGURATION, SYSTEM WAS RESET TO STANDARD VALUES" | logger -p user.info -e -t GRAYLOG-HELPER
-else
-    echo "[INFO] - SUCCESSFULLY REMOVED INPUT ON PORT(S) ${INPUT_PORT} BY ${USER^^}"
-    echo "[INFO] - SUCCESSFULLY REMOVED INPUT ON PORT(S) ${INPUT_PORT} BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
-fi
-exit
+main "$@"

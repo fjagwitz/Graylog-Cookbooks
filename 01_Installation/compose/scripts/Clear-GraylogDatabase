@@ -1,55 +1,61 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# Usage: 
-# Clear-GraylogDatabase
+# Deletes ALL log messages (data nodes and warm tier). The configuration in
+# MongoDB is kept; Graylog creates new indices when it starts again.
+#
+# Usage:
+#   Clear-GraylogDatabase
 
-sudo date >/dev/null
+set -o nounset
+set -o pipefail
 
-read -p "[INPUT] - MOVING FORWARD WILL DELETE ALL LOG MESSAGES COLLECTED SO FAR [no]: " CONSENT
-CONSENT=${CONSENT:-no}
+readonly GRAYLOG_PATH="/opt/graylog"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly WAIT_ATTEMPTS=90 WAIT_INTERVAL=10   # 15 minutes
 
-if [[ ${CONSENT} != "yes" ]]
-then
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, NO DATA DELETED, EXIT " | logger -p user.info -e -t GRAYLOG-HELPER
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, NO DATA DELETED, EXIT "
-    exit
-fi 
+info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
+die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
+compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
 
-GRAYLOG_PATH="/opt/graylog"
+main () {
+    local consent attempt
+    local -a datanodes graylog_nodes
 
-echo "[INFO] - GRAYLOG DATABASE BEING CLEARED RIGHT NOW, THIS TAKES SOME TIME... "
-echo "[INFO] - STOP GRAYLOG STACK " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml stop nginx1 2>/dev/null >/dev/null
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
+    [[ -f ${COMPOSE_FILE} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml stop graylog1 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml stop graylog2 2>/dev/null >/dev/null
+    read -rp "[INPUT] - MOVING FORWARD WILL DELETE ALL LOG MESSAGES COLLECTED SO FAR [no]: " consent
+    [[ ${consent:-no} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NO DATA DELETED"; exit 0; }
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down datanode1 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down datanode2 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down datanode3 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down datanode9 2>/dev/null >/dev/null
+    mapfile -t datanodes < <(compose config --services 2>/dev/null | grep '^datanode')
+    mapfile -t graylog_nodes < <(compose config --services 2>/dev/null | grep -E '^graylog[0-9]+$')
+    (( ${#datanodes[@]} > 0 && ${#graylog_nodes[@]} > 0 )) || die "COULD NOT READ THE SERVICES FROM ${COMPOSE_FILE}"
 
-echo "[INFO] - DELETE ALL LOG MESSAGES FROM GRAYLOG DATABASE " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo rm -rf ${GRAYLOG_PATH}/database/datanode[1-3]/*
-sudo rm -rf ${GRAYLOG_PATH}/database/warm_tier/*
+    info "STOP INGESTION (NGINX1) AND GRAYLOG, THIS TAKES SOME TIME"
+    compose stop nginx1 "${graylog_nodes[@]}" >/dev/null 2>&1 || die "COULD NOT STOP NGINX1 AND GRAYLOG"
+    compose down "${datanodes[@]}" >/dev/null 2>&1 || die "COULD NOT STOP THE DATA NODES"
 
-echo "[INFO] - RESTART GRAYLOG DATABASE COMPONENTS" | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d datanode1 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d datanode2 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d datanode3 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d datanode9 2>/dev/null >/dev/null
+    info "DELETE ALL LOG MESSAGES (BY ${RUN_BY^^})"
+    # find instead of 'rm -rf dir/*': also removes hidden files and works without shell globbing as root
+    sudo find "${datanodes[@]/#/${GRAYLOG_PATH}/database/}" "${GRAYLOG_PATH}/database/warm_tier" \
+        -mindepth 1 -delete || die "COULD NOT DELETE ALL DATA, THE STACK IS STOPPED - CHECK ${GRAYLOG_PATH}/database"
 
-while [[ $(sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml exec -it datanode1 curl -s http://localhost:9200/_cluster/health | jq -r .status) != "green" ]]; do sleep 2s; done
+    info "START DATA NODES AND GRAYLOG"
+    compose up -d "${datanodes[@]}" >/dev/null 2>&1 || die "COULD NOT START THE DATA NODES"
+    compose start "${graylog_nodes[@]}" >/dev/null 2>&1 || die "COULD NOT START GRAYLOG"
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml start graylog1 2>/dev/null >/dev/null
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml start graylog2 2>/dev/null >/dev/null
+    # The data node image has neither curl nor a health check: wait for Graylog instead
+    for (( attempt = 1; attempt <= WAIT_ATTEMPTS; attempt++ ))
+    do
+        [[ $(compose exec -T "${graylog_nodes[0]}" curl -s --max-time 5 http://localhost:9000/api/system/lbstatus 2>/dev/null) == "ALIVE" ]] && break
+        sleep "${WAIT_INTERVAL}"
+    done
+    (( attempt <= WAIT_ATTEMPTS )) || info "GRAYLOG IS NOT ALIVE YET, STARTING NGINX1 ANYWAY - CHECK System > Overview"
 
-while [[ $(sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml exec -it graylog1 curl -s http://localhost:9000/api/system/lbstatus) != "ALIVE" ]]; do sleep 2s; done
+    compose start nginx1 >/dev/null 2>&1 || die "COULD NOT START NGINX1"
+    info "GRAYLOG DATABASE COMPLETELY CLEARED BY ${RUN_BY^^}"
+}
 
-echo "[INFO] - START GRAYLOG STACK " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml start nginx1 2>/dev/null >/dev/null
-
-echo "[INFO] - GRAYLOG DATABASE COMPLETELY CLEARED BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - GRAYLOG DATABASE COMPLETELY CLEARED BY ${USER^^}" 
-
-exit
+main "$@"

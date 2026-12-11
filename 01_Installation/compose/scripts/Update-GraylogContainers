@@ -1,46 +1,54 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# This Script updates solely the Graylog Containers, not any of the others such as MongoDB or Opensearch
+# Updates only the Graylog containers (not MongoDB, data nodes or others) to the
+# latest image of the configured version, one node after another.
 #
-# Usage: 
-# Update-GraylogContainers
+# Usage:
+#   Update-GraylogContainers
 
-sudo date >/dev/null
+set -o nounset
+set -o pipefail
 
-read -p "[INPUT] - MOVING FORWARD WILL RESTART THE STACK [yes/no]: " CONSENT
-CONSENT=${CONSENT:-yes}
+readonly GRAYLOG_PATH="/opt/graylog"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly WAIT_ATTEMPTS=60 WAIT_INTERVAL=10   # 10 minutes per node
 
-if [[ ${CONSENT} != "yes" ]]
-then
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, EXIT " | logger -p user.info -e -t GRAYLOG-HELPER
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, EXIT "
-    exit
-fi 
+info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
+die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
+compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
 
-GRAYLOG_PATH="/opt/graylog"
-COMPOSE_FILE=${GRAYLOG_PATH}/docker-compose.yaml
+main () {
+    local consent node attempt
+    local -a graylog_nodes
 
-echo "[INFO] - UPDATE CONTAINER IMAGES " | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - UPDATE CONTAINER IMAGES " 
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
+    [[ -f ${COMPOSE_FILE} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
 
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml pull 2>/dev/null >/dev/null
+    read -rp "[INPUT] - MOVING FORWARD WILL RESTART THE GRAYLOG CONTAINERS [yes]: " consent
+    [[ ${consent:-yes} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NOTHING CHANGED"; exit 0; }
 
-echo "[INFO] - UPDATE CONTAINER GRAYLOG1 " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down graylog1 2>/dev/null >/dev/null
-wait
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d graylog1 2>/dev/null >/dev/null
+    mapfile -t graylog_nodes < <(compose config --services 2>/dev/null | grep -E '^graylog[0-9]+$')
+    (( ${#graylog_nodes[@]} > 0 )) || die "COULD NOT READ THE SERVICES FROM ${COMPOSE_FILE}"
 
-echo "[INFO] - UPDATE CONTAINER GRAYLOG2 " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down graylog2 2>/dev/null >/dev/null
-wait
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d graylog2 2>/dev/null >/dev/null
+    info "PULL GRAYLOG IMAGES"
+    compose pull --quiet "${graylog_nodes[@]}" || die "COULD NOT PULL THE GRAYLOG IMAGES"
 
-while [[ $(curl -s http://localhost/api/system/lbstatus) != "ALIVE" ]]
+    # One node at a time: the other one keeps processing; 'up' recreates only if the image changed
+    for node in "${graylog_nodes[@]}"
     do
-    sleep 10s
-done
+        info "UPDATE CONTAINER ${node^^}"
+        compose up -d --no-deps "${node}" >/dev/null 2>&1 || die "COULD NOT UPDATE ${node^^}"
+        for (( attempt = 1; attempt <= WAIT_ATTEMPTS; attempt++ ))
+        do
+            [[ $(compose exec -T "${node}" curl -s --max-time 5 http://localhost:9000/api/system/lbstatus 2>/dev/null) == "ALIVE" ]] && break
+            sleep "${WAIT_INTERVAL}"
+        done
+        (( attempt <= WAIT_ATTEMPTS )) || die "${node^^} DID NOT COME BACK WITHIN $(( WAIT_ATTEMPTS * WAIT_INTERVAL / 60 )) MINUTES, STOPPING THE UPDATE"
+    done
 
-echo "[INFO] - GRAYLOG CONTAINERS SUCCESFULLY UPDATED BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - GRAYLOG CONTAINERS SUCCESFULLY UPDATED BY ${USER^^}" 
+    info "GRAYLOG CONTAINERS SUCCESSFULLY UPDATED BY ${RUN_BY^^}"
+}
 
-exit
+main "$@"
