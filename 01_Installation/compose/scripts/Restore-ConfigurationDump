@@ -19,15 +19,61 @@ readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
 readonly BACKUP_PATH="${GRAYLOG_PATH}/backup"
 readonly LOG_TAG="GRAYLOG-HELPER"
 readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
-readonly WAIT_ATTEMPTS=60 WAIT_INTERVAL=10   # 10 minutes
+readonly SCRIPT_NAME="${0##*/}"
+CLEANUP_PATHS=()
 
-info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
-die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
-compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
+# log PRIORITY MESSAGE... - syslog, tagged with script and function chain:
+#   journalctl -t GRAYLOG-HELPER          all helper script runs
+#   journalctl -t GRAYLOG-HELPER -p err   failures only
+log () {
+    local priority=${1} context="" i
+    shift
+    for (( i = 1; i < ${#FUNCNAME[@]}; i++ ))
+    do
+        case ${FUNCNAME[i]} in
+            log|info|warn|die|main) ;;
+            *) context="${FUNCNAME[i]}${context:+>${context}}" ;;
+        esac
+    done
+    logger -p "user.${priority}" -t "${LOG_TAG}" -- "[${SCRIPT_NAME}${context:+:${context}}] $*" 2>/dev/null
+    return 0
+}
+info () { echo "[INFO] - $*"; log info "$@"; }
+warn () { echo "[WARN] - $*" >&2; log warning "$@"; }
+die ()  { echo "[ERROR] - $*" >&2; log err "$@"; exit 1; }
+
+# compose ARGS... - docker compose for the stack; every call is logged with its result
+compose () {
+    local rc=0
+    sudo docker compose -f "${COMPOSE_FILE}" "$@" || rc=$?
+    if (( rc == 0 ))
+    then
+        log debug "docker compose $* - SUCCESS"
+    else
+        log err "docker compose $* - FAILED (RC ${rc})"
+    fi
+    return "${rc}"
+}
+
+# Final result of every run, also on unexpected exits; removes temporary paths
+on_exit () {
+    local rc=$?
+    (( ${#CLEANUP_PATHS[@]} == 0 )) || sudo rm -rf -- "${CLEANUP_PATHS[@]}" 2>/dev/null
+    if (( rc == 0 ))
+    then
+        log info "FINISHED SUCCESSFULLY (RUN BY ${RUN_BY})"
+    else
+        log err "FINISHED WITH ERROR (EXIT CODE ${rc}, RUN BY ${RUN_BY})"
+    fi
+}
+trap on_exit EXIT
+readonly WAIT_ATTEMPTS=60 WAIT_INTERVAL=10   # 10 minutes
 
 main () {
     local archive=${1-} consent restore_dir dump_dir attempt node
     local -a graylog_nodes
+
+    log info "STARTED BY ${RUN_BY}${*:+ (ARGUMENTS: $*)}"
 
     sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
     [[ -f ${COMPOSE_FILE} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
@@ -50,8 +96,7 @@ main () {
     restore_dir="${BACKUP_PATH}/.restore-$$"
     sudo mkdir -p "${restore_dir}" && sudo tar -xzf "${BACKUP_PATH}/${archive}" -C "${restore_dir}" \
         || { sudo rm -rf -- "${restore_dir}"; die "COULD NOT EXTRACT ${archive}"; }
-    # shellcheck disable=SC2064 # expand now: the variable is local to main
-    trap "sudo rm -rf -- '${restore_dir}'" EXIT
+    CLEANUP_PATHS+=("${restore_dir}")
 
     # The dump root contains the folder "graylog" (works for old archives with absolute paths, too)
     dump_dir=$(sudo find "${restore_dir}" -type d -name graylog -printf '%h\n' | head -n 1)

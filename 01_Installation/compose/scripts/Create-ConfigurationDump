@@ -17,14 +17,58 @@ readonly BACKUP_PATH="${GRAYLOG_PATH}/backup"
 readonly KEEP_BACKUPS=14
 readonly LOG_TAG="GRAYLOG-HELPER"
 readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly SCRIPT_NAME="${0##*/}"
+CLEANUP_PATHS=()
+
+# log PRIORITY MESSAGE... - syslog, tagged with script and function chain:
+#   journalctl -t GRAYLOG-HELPER          all helper script runs
+#   journalctl -t GRAYLOG-HELPER -p err   failures only
+log () {
+    local priority=${1} context="" i
+    shift
+    for (( i = 1; i < ${#FUNCNAME[@]}; i++ ))
+    do
+        case ${FUNCNAME[i]} in
+            log|info|warn|die|main) ;;
+            *) context="${FUNCNAME[i]}${context:+>${context}}" ;;
+        esac
+    done
+    logger -p "user.${priority}" -t "${LOG_TAG}" -- "[${SCRIPT_NAME}${context:+:${context}}] $*" 2>/dev/null
+    return 0
+}
+info () { echo "[INFO] - $*"; log info "$@"; }
+warn () { echo "[WARN] - $*" >&2; log warning "$@"; }
+die ()  { echo "[ERROR] - $*" >&2; log err "$@"; exit 1; }
+
+# compose ARGS... - docker compose for the stack; every call is logged with its result
+compose () {
+    local rc=0
+    sudo docker compose -f "${COMPOSE_FILE}" "$@" || rc=$?
+    if (( rc == 0 ))
+    then
+        log debug "docker compose $* - SUCCESS"
+    else
+        log err "docker compose $* - FAILED (RC ${rc})"
+    fi
+    return "${rc}"
+}
+
+# Final result of every run, also on unexpected exits; removes temporary paths
+on_exit () {
+    local rc=$?
+    (( ${#CLEANUP_PATHS[@]} == 0 )) || sudo rm -rf -- "${CLEANUP_PATHS[@]}" 2>/dev/null
+    if (( rc == 0 ))
+    then
+        log info "FINISHED SUCCESSFULLY (RUN BY ${RUN_BY})"
+    else
+        log err "FINISHED WITH ERROR (EXIT CODE ${rc}, RUN BY ${RUN_BY})"
+    fi
+}
+trap on_exit EXIT
 TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
 readonly TIMESTAMP
 readonly STACK_BACKUP="${TIMESTAMP}_GRAYLOG_STACK_BACKUP"
 readonly MONGO_BACKUP="${TIMESTAMP}_GRAYLOG_CONFIGURATION_BACKUP"
-
-info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
-die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
-compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
 
 # rotate SUFFIX - keeps the newest KEEP_BACKUPS archives ending in SUFFIX (names sort by date)
 rotate () {
@@ -36,13 +80,22 @@ rotate () {
     do
         file=${archives[0]}
         archives=("${archives[@]:1}")
-        sudo rm -f -- "${BACKUP_PATH}/${file}" && info "BACKUP ${file} DELETED, ${#archives[@]} REMAINING"
+        if sudo rm -f -- "${BACKUP_PATH}/${file}"
+        then
+            info "BACKUP ${file} DELETED, ${#archives[@]} REMAINING"
+        else
+            warn "COULD NOT DELETE OLD BACKUP ${file}"
+            return 1
+        fi
     done
+    log info "ROTATION ${1}: ${#archives[@]} BACKUP(S) KEPT (MAXIMUM ${KEEP_BACKUPS})"
 }
 
 main () {
     local -a stack_files=()
     local item size
+
+    log info "STARTED BY ${RUN_BY}${*:+ (ARGUMENTS: $*)}"
 
     sudo -n true 2>/dev/null || sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
     [[ -f ${COMPOSE_FILE} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
@@ -54,6 +107,7 @@ main () {
     done
     sudo tar -czf "${BACKUP_PATH}/${STACK_BACKUP}.tar.gz" -C "${GRAYLOG_PATH}" "${stack_files[@]}" \
         || die "STACK BACKUP FAILED"
+    info "STACK BACKUP ${STACK_BACKUP}.tar.gz CREATED (${stack_files[*]})"
 
     # mongodump writes to /backup inside the container (= BACKUP_PATH); -T: also works without a terminal (cron)
     compose exec -T mongodb1 mongodump --host=localhost --port=27017 --quiet --out "/backup/${MONGO_BACKUP}" \
@@ -65,8 +119,8 @@ main () {
     size=$(sudo du -h "${BACKUP_PATH}/${MONGO_BACKUP}.tar.gz" | cut -f 1)
     info "GRAYLOG CONFIGURATION BACKUP ${MONGO_BACKUP}.tar.gz (SIZE: ${size}) CREATED BY ${RUN_BY^^}"
 
-    rotate GRAYLOG_STACK_BACKUP
-    rotate GRAYLOG_CONFIGURATION_BACKUP
+    rotate GRAYLOG_STACK_BACKUP || die "ROTATION OF THE STACK BACKUPS FAILED"
+    rotate GRAYLOG_CONFIGURATION_BACKUP || die "ROTATION OF THE CONFIGURATION BACKUPS FAILED"
 }
 
 main "$@"

@@ -112,6 +112,7 @@ COLLECTOR_INGEST_READY="false"
 COLLECTOR_FLEET_ID=""
 COLLECTOR_ENROLLMENT_TOKEN=""
 INSTALL_PHASE=""
+CURRENT_STEP=""
 KEEPALIVE_PID=""
 TMP_PATHS=()
 FAILED_ACTIONS=()
@@ -134,12 +135,27 @@ fi
 #
 # Helpers: logging, error handling, prompts
 
-# log PRIORITY MESSAGE... - syslog (journalctl -t GRAYLOG-INSTALLER) and log file
+# log PRIORITY MESSAGE... - syslog (journalctl -t GRAYLOG-INSTALLER) and log file.
+# Every line names the function chain it comes from, e.g.
+#   [ERR] [install_graylog_sidecar>tag_sidecar_configurations>gl_api] API GET ... - HTTP 500
+# Priorities: err = failure, warning = non-fatal problem, info = step result, debug = detail
 log () {
-    local priority=${1}
+    local priority=${1} context="" frame i
     shift
-    logger -p "user.${priority}" -t "${LOG_TAG}" -- "$*" 2>/dev/null
-    printf '%(%F %T)T [%s] - %s\n' -1 "${priority^^}" "$*" >>"${LOG_FILE}" 2>/dev/null
+
+    # Skip the logging helpers themselves and the generic entry points
+    for (( i = 1; i < ${#FUNCNAME[@]}; i++ ))
+    do
+        frame=${FUNCNAME[i]}
+        case ${frame} in
+            log|info|warn|die|fail|run_step|main|run_installation|run_post_installation|source) ;;
+            *) context="${frame}${context:+>${context}}" ;;
+        esac
+    done
+    context="[${context:-main}${CURRENT_STEP:+ @ ${CURRENT_STEP}}]"
+
+    logger -p "user.${priority}" -t "${LOG_TAG}" -- "${context} $*" 2>/dev/null
+    printf '%(%F %T)T [%s] %s %s\n' -1 "${priority^^}" "${context}" "$*" >>"${LOG_FILE}" 2>/dev/null
     return 0
 }
 
@@ -161,24 +177,48 @@ die () {
 }
 
 # fail MESSAGE... - a non-fatal action failed; shown again in the summary at the end
+# (console: yellow warning, as the installation goes on; log: err, as the action failed)
 fail () {
-    warn "$@"
+    printf '%s[WARN] - %s%s\n' "${C_YELLOW}" "$*" "${C_RESET}" >&2
+    log err "$@"
     FAILED_ACTIONS+=("$*")
     return 1
 }
 
-# run_step DESCRIPTION COMMAND [ARGS...] - runs a non-fatal step and records a
-# failure unless the step already reported a more specific one
+# run_step [--fatal] DESCRIPTION COMMAND [ARGS...]
+#   Runs one installation step and logs START, SUCCESS or FAILED with return code,
+#   duration and the number of non-fatal errors the step reported. A failing
+#   --fatal step ends the script; a failing non-fatal step is recorded for the
+#   summary unless it already reported a more specific failure.
 run_step () {
-    local description=${1} failures_before=${#FAILED_ACTIONS[@]} rc=0
+    local fatal="false" description step_function failures_before=${#FAILED_ACTIONS[@]} rc=0 started=${SECONDS} errors
+    local previous_step=${CURRENT_STEP}
+
+    [[ ${1} == "--fatal" ]] && { fatal="true"; shift; }
+    description=${1}
     shift
 
-    log info "STEP: ${description}"
+    CURRENT_STEP=${description}
+    step_function=${1}
+    log info "STEP START: ${description} (${step_function})"
     "$@" || rc=$?
-    if (( rc != 0 && ${#FAILED_ACTIONS[@]} == failures_before ))
+    errors=$(( ${#FAILED_ACTIONS[@]} - failures_before ))
+
+    if (( rc == 0 ))
     then
-        fail "${description} FAILED (DETAILS: ${LOG_FILE})"
+        if (( errors > 0 ))
+        then
+            log warning "STEP DONE WITH ${errors} ERROR(S): ${description} (${step_function}, $(( SECONDS - started ))s)"
+        else
+            log info "STEP SUCCESS: ${description} (${step_function}, $(( SECONDS - started ))s)"
+        fi
+    else
+        log err "STEP FAILED: ${description} (${step_function}, RC ${rc}, $(( SECONDS - started ))s)"
+        [[ ${fatal} == "true" ]] && die "${description} FAILED (DETAILS: ${LOG_FILE})"
+        (( errors == 0 )) && fail "${description} FAILED (DETAILS: ${LOG_FILE})"
     fi
+
+    CURRENT_STEP=${previous_step}
     return "${rc}"
 }
 
@@ -195,6 +235,14 @@ ask () {
         IFS= read -rp "${question}" _ask_answer
     fi
     _ask_answer=${_ask_answer:-${3}}
+
+    # Secrets are never logged
+    if [[ ${4-} == "secret" ]]
+    then
+        log info "INPUT: ${2} -> (hidden)"
+    else
+        log info "INPUT: ${2} -> ${_ask_answer}"
+    fi
 }
 
 on_exit () {
@@ -221,6 +269,14 @@ on_exit () {
         warn "DETAILS: ${LOG_FILE} AND 'journalctl -t ${LOG_TAG}'"
     fi
 
+    # Final result of the run: the first place to look for a root cause
+    if (( exit_code == 0 ))
+    then
+        log info "RUN FINISHED (EXIT CODE 0, ${#FAILED_ACTIONS[@]} NON-FATAL ERROR(S), ${SECONDS}s)"
+    else
+        log err "RUN ABORTED (EXIT CODE ${exit_code}, IN STEP: ${CURRENT_STEP:-none}, ${#FAILED_ACTIONS[@]} NON-FATAL ERROR(S), ${SECONDS}s)"
+    fi
+
     if (( exit_code != 0 )) && [[ ${INSTALL_PHASE} == "install" ]]
     then
         printf '%s[ERROR] - %s%s\n' "${C_RED}" \
@@ -233,45 +289,81 @@ on_exit () {
 ###############################################################################
 #
 # Helpers: system and API access
+# Every helper logs its own result: failures as err (or warning where the caller
+# can continue), successes as info or, for frequent calls, as debug.
 
 apt_get () {
+    local rc=0
     local -a proxy=()
+
     [[ -n ${SYSTEM_PROXY} ]] && proxy=(-o "Acquire::http::Proxy=${SYSTEM_PROXY}" -o "Acquire::https::Proxy=${SYSTEM_PROXY}")
     sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -q -y \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
-        -o DPkg::Lock::Timeout=300 "${proxy[@]}" "$@" >>"${LOG_FILE}" 2>&1
+        -o DPkg::Lock::Timeout=300 "${proxy[@]}" "$@" >>"${LOG_FILE}" 2>&1 || rc=$?
+
+    if (( rc == 0 ))
+    then
+        log info "apt-get $* - SUCCESS"
+    else
+        log err "apt-get $* - FAILED (RC ${rc}, OUTPUT IN ${LOG_FILE})"
+    fi
+    return "${rc}"
 }
 
 compose () {
-    sudo docker compose -f "${GRAYLOG_COMPOSE_FILE}" "$@"
+    local rc=0
+
+    sudo docker compose -f "${GRAYLOG_COMPOSE_FILE}" "$@" || rc=$?
+    if (( rc == 0 ))
+    then
+        log debug "docker compose $* - SUCCESS"
+    else
+        log err "docker compose $* - FAILED (RC ${rc})"
+    fi
+    return "${rc}"
 }
 
+# is_package_installed PACKAGE - a check, so "not installed" is logged as info, not as failure
 is_package_installed () {
-    dpkg-query -W -f='${Status}' "${1}" 2>/dev/null | grep -q "install ok installed"
+    if dpkg-query -W -f='${Status}' "${1}" 2>/dev/null | grep -q "install ok installed"
+    then
+        log info "PACKAGE ${1} IS INSTALLED"
+        return 0
+    fi
+    log info "PACKAGE ${1} IS NOT INSTALLED"
+    return 1
 }
 
 # download URL DESTINATION [MODE] [SHA256] - downloads as the current user (keeps
 # the proxy settings), verifies the checksum if given and installs the file with
 # sudo only where the target folder is not writable by the current user
 download () {
-    local url=${1} destination=${2} mode=${3:-0644} sha256=${4-} tmp_file
+    local url=${1} destination=${2} mode=${3:-0644} sha256=${4-} tmp_file rc=0
     local -a install_cmd=(install)
 
     [[ -w $(dirname "${destination}") ]] || install_cmd=(sudo install)
-    tmp_file=$(mktemp) || return 1
+    tmp_file=$(mktemp) || { log err "COULD NOT CREATE A TEMPORARY FILE FOR ${url}"; return 1; }
 
-    if curl -fsSL --retry 5 --retry-delay 5 --retry-connrefused --connect-timeout 15 \
-            -o "${tmp_file}" "${url}" >>"${LOG_FILE}" 2>&1 \
-        && { [[ -z ${sha256} ]] || sha256sum --quiet -c <<<"${sha256}  ${tmp_file}" >>"${LOG_FILE}" 2>&1; } \
-        && "${install_cmd[@]}" -m "${mode}" "${tmp_file}" "${destination}" 2>>"${LOG_FILE}"
+    curl -fsSL --retry 5 --retry-delay 5 --retry-connrefused --connect-timeout 15 \
+        -o "${tmp_file}" "${url}" >>"${LOG_FILE}" 2>&1 || rc=$?
+
+    if (( rc != 0 ))
     then
-        rm -f "${tmp_file}"
-        return 0
+        log err "DOWNLOAD FAILED (CURL RC ${rc}): ${url}"
+    elif [[ -n ${sha256} ]] && ! sha256sum --quiet -c <<<"${sha256}  ${tmp_file}" >>"${LOG_FILE}" 2>&1
+    then
+        rc=1
+        log err "CHECKSUM MISMATCH (EXPECTED SHA-256 ${sha256}): ${url}"
+    elif ! "${install_cmd[@]}" -m "${mode}" "${tmp_file}" "${destination}" 2>>"${LOG_FILE}"
+    then
+        rc=1
+        log err "COULD NOT INSTALL THE DOWNLOAD TO ${destination}"
+    else
+        log info "DOWNLOADED ${url} TO ${destination}${sha256:+ (SHA-256 VERIFIED)}"
     fi
 
     rm -f "${tmp_file}"
-    log err "DOWNLOAD OR CHECKSUM VERIFICATION FAILED: ${url}"
-    return 1
+    return "${rc}"
 }
 
 # download_collector_asset FILE DESTINATION - Graylog Collector release asset, SHA-256 verified
@@ -282,20 +374,27 @@ download_collector_asset () {
         | awk -v file="${file}" '$2 == file {print $1}')
     if [[ -z ${sha256} ]]
     then
-        log err "NO CHECKSUM FOR ${file} IN ${GRAYLOG_COLLECTOR_RELEASES}/SHA256SUMS"
+        log err "NO CHECKSUM FOR ${file} IN ${GRAYLOG_COLLECTOR_RELEASES}/SHA256SUMS (RELEASE OR FILE MISSING?)"
         return 1
     fi
+    log debug "CHECKSUM FOR ${file}: ${sha256}"
     download "${GRAYLOG_COLLECTOR_RELEASES}/${file}" "${destination}" 0644 "${sha256}"
 }
 
-# Escape a string for the replacement part of a sed s||| expression
+# sed_escape STRING - escapes a string for the replacement part of a sed s||| expression.
+# Pure text function without side effects; not logged, as it handles secrets.
 sed_escape () {
     printf '%s' "${1}" | sed -e 's/[\\&|]/\\&/g'
 }
 
 # to_crlf FILE... - Windows files need CRLF line endings
 to_crlf () {
-    sudo unix2dos -q -- "$@" >>"${LOG_FILE}" 2>&1 || fail "COULD NOT CONVERT ${*} TO CRLF"
+    if sudo unix2dos -q -- "$@" >>"${LOG_FILE}" 2>&1
+    then
+        log info "CONVERTED TO CRLF: $*"
+        return 0
+    fi
+    fail "COULD NOT CONVERT ${*} TO CRLF"
 }
 
 write_state () {
@@ -308,9 +407,17 @@ write_state () {
 }
 
 remove_script () {
-    [[ -f ${SCRIPT_PATH} ]] || return 0
-    rm -f -- "${SCRIPT_PATH}" 2>/dev/null || sudo -n rm -f -- "${SCRIPT_PATH}" 2>/dev/null \
-        || fail "COULD NOT REMOVE ${SCRIPT_PATH}, PLEASE DELETE IT MANUALLY"
+    if [[ ! -f ${SCRIPT_PATH} ]]
+    then
+        log info "INSTALLER ${SCRIPT_PATH:-<none>} ALREADY REMOVED"
+        return 0
+    fi
+    if rm -f -- "${SCRIPT_PATH}" 2>/dev/null || sudo -n rm -f -- "${SCRIPT_PATH}" 2>/dev/null
+    then
+        log info "INSTALLER ${SCRIPT_PATH} REMOVED"
+        return 0
+    fi
+    fail "COULD NOT REMOVE ${SCRIPT_PATH}, PLEASE DELETE IT MANUALLY"
 }
 
 # gl_api METHOD PATH_OR_URL [JSON]
@@ -320,7 +427,7 @@ remove_script () {
 #   HTTP codes listed in GL_EXPECTED_STATUS still return non-zero, but are
 #   logged as INFO instead of ERROR. Credentials come from GL_AUTH
 #   ("user:password" or "<token>:token") and are handed to curl through a
-#   file descriptor, so they never show up in the process list.
+#   file descriptor, so they never show up in the process list or the log.
 gl_api () {
     local method=${1} target=${2} data=${3-} url response status rc=0 auth=${GL_AUTH//\\/\\\\}
     local -a curl_args=(-sS --noproxy '*' --connect-timeout 10 --max-time 300 -X "${method}"
@@ -345,9 +452,9 @@ gl_api () {
         GL_LAST_STATUS="000"
         if [[ " ${GL_EXPECTED_STATUS} " == *" 000 "* ]]
         then
-            log info "API ${method} ${url%%\?*} - NOT REACHABLE YET"
+            log info "API ${method} ${url%%\?*} - NOT REACHABLE YET (CURL RC ${rc})"
         else
-            log err "API ${method} ${url%%\?*} - CONNECTION FAILED"
+            log err "API ${method} ${url%%\?*} - CONNECTION FAILED (CURL RC ${rc})"
         fi
         return 1
     fi
@@ -367,6 +474,8 @@ gl_api () {
         return 1
     fi
 
+    # The body may contain tokens: only the status is logged
+    log debug "API ${method} ${url%%\?*} - HTTP ${status}"
     printf '%s' "${GL_LAST_RESPONSE}"
 }
 
@@ -375,8 +484,12 @@ gl_try () {
     local description=${1}
     shift
 
-    log info "${description}"
-    gl_api "$@" >/dev/null || fail "${description} FAILED (HTTP ${GL_LAST_STATUS:-000}, DETAILS: ${LOG_FILE})"
+    if gl_api "$@" >/dev/null
+    then
+        log info "${description} - SUCCESS"
+        return 0
+    fi
+    fail "${description} FAILED (HTTP ${GL_LAST_STATUS:-000}, DETAILS: ${LOG_FILE})"
 }
 
 wait_for_graylog () {
@@ -384,12 +497,16 @@ wait_for_graylog () {
 
     for (( attempt = 1; attempt <= SYSTEM_ATTEMPTS; attempt++ ))
     do
-        [[ $(curl -s --noproxy '*' --max-time 10 "${GRAYLOG_API}/system/lbstatus" 2>/dev/null) == "ALIVE" ]] && return 0
+        if [[ $(curl -s --noproxy '*' --max-time 10 "${GRAYLOG_API}/system/lbstatus" 2>/dev/null) == "ALIVE" ]]
+        then
+            log info "GRAYLOG IS ALIVE (ATTEMPT ${attempt})"
+            return 0
+        fi
         info "WAIT FOR GRAYLOG TO COME UP (${attempt}/${SYSTEM_ATTEMPTS})"
         sleep "${SYSTEM_INTERVAL}"
     done
 
-    log err "GRAYLOG DID NOT BECOME AVAILABLE WITHIN $(( SYSTEM_ATTEMPTS * SYSTEM_INTERVAL / 60 )) MINUTES"
+    log err "GRAYLOG DID NOT BECOME AVAILABLE WITHIN $(( SYSTEM_ATTEMPTS * SYSTEM_INTERVAL / 60 )) MINUTES (CHECK: sudo docker compose -f ${GRAYLOG_COMPOSE_FILE} ps)"
     return 1
 }
 
@@ -400,11 +517,14 @@ restart_containers () {
     read -ra services <<<"${1}"
 
     log info "RESTART CONTAINER(S) ${services[*]^^}"
-    compose down "${services[@]}" >>"${LOG_FILE}" 2>&1 || return 1
+    compose down "${services[@]}" >>"${LOG_FILE}" 2>&1 \
+        || { log err "COULD NOT STOP CONTAINER(S) ${services[*]^^}"; return 1; }
     for service in "${services[@]}"
     do
-        compose up -d --quiet-pull "${service}" >>"${LOG_FILE}" 2>&1 || return 1
+        compose up -d --quiet-pull "${service}" >>"${LOG_FILE}" 2>&1 \
+            || { log err "COULD NOT START CONTAINER ${service^^}"; return 1; }
     done
+    log info "CONTAINER(S) ${services[*]^^} RESTARTED"
 }
 
 # create_user_token USERNAME TTL_DAYS - prints a new API token of a Graylog user
@@ -412,21 +532,21 @@ create_user_token () {
     local username=${1} ttl_days=${2} user_id token
     local GL_AUTH="${GRAYLOG_ADMIN}:${GRAYLOG_PASSWORD}"
 
-    log info "CREATE GRAYLOG API TOKEN FOR ${username^^}"
     user_id=$(gl_api GET /users | jq -r --arg name "${username}" '.users[] | select(.username == $name) | .id' 2>/dev/null)
     [[ -n ${user_id} ]] || { log err "USER ${username^^} NOT FOUND IN GRAYLOG"; return 1; }
 
     token=$(gl_api POST "/users/${user_id}/tokens/evaluation-${username}" "{\"token_ttl\":\"P${ttl_days}D\"}" \
         | jq -r '.token // empty' 2>/dev/null)
-    [[ -n ${token} ]] || { log err "TOKEN FOR ${username^^} COULD NOT BE CREATED"; return 1; }
+    [[ -n ${token} ]] || { log err "API TOKEN FOR ${username^^} COULD NOT BE CREATED"; return 1; }
 
+    log info "API TOKEN 'evaluation-${username}' FOR ${username^^} CREATED (VALID ${ttl_days} DAYS)"
     printf '%s\n' "${token}"
 }
 
 # tag_sidecar_configurations NAME_REGEX TAG - sets TAG on all sidecar configurations
 # whose name matches; waits for the content pack templates to appear
 tag_sidecar_configurations () {
-    local name_regex=${1} tag=${2} attempt ids="" id configuration payload
+    local name_regex=${1} tag=${2} attempt ids="" id configuration payload tagged=0 failures_before=${#FAILED_ACTIONS[@]}
 
     for (( attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++ ))
     do
@@ -436,15 +556,22 @@ tag_sidecar_configurations () {
         info "WAIT FOR SIDECAR CONFIGURATIONS MATCHING '${name_regex}' (${attempt}/${RETRY_ATTEMPTS})"
         sleep "${RETRY_INTERVAL}"
     done
-    [[ -n ${ids} ]] || { fail "NO SIDECAR CONFIGURATIONS MATCHING '${name_regex}' FOUND, SKIPPING TAG ${tag^^}"; return 1; }
+    [[ -n ${ids} ]] || { fail "NO SIDECAR CONFIGURATIONS MATCHING '${name_regex}' FOUND (CONTENT PACKS INSTALLED?), SKIPPING TAG ${tag^^}"; return 1; }
 
     for id in ${ids}
     do
         configuration=$(gl_api GET "/sidecar/configurations/${id}") || { fail "COULD NOT READ SIDECAR CONFIGURATION ${id}"; continue; }
         payload=$(jq -c --arg tag "${tag}" '{id, name, color, collector_id, template, tags: [$tag]}' <<<"${configuration}")
         gl_try "TAG SIDECAR CONFIGURATION $(jq -r '.name' <<<"${configuration}") WITH ${tag^^}" \
-            PUT "/sidecar/configurations/${id}" "${payload}"
+            PUT "/sidecar/configurations/${id}" "${payload}" && (( ++tagged ))
     done
+
+    if (( ${#FAILED_ACTIONS[@]} > failures_before ))
+    then
+        log err "TAG ${tag^^}: ${tagged} OF $(wc -w <<<"${ids}") CONFIGURATION(S) TAGGED"
+        return 1
+    fi
+    log info "TAG ${tag^^}: ALL ${tagged} CONFIGURATION(S) MATCHING '${name_regex}' TAGGED"
 }
 
 # Saving the collector settings initialises the collector CA and creates the ingest
@@ -452,7 +579,11 @@ tag_sidecar_configurations () {
 configure_collector_ingest () {
     local payload
 
-    [[ ${COLLECTOR_INGEST_READY} == "true" ]] && return 0
+    if [[ ${COLLECTOR_INGEST_READY} == "true" ]]
+    then
+        log info "COLLECTOR INGEST ENDPOINT ALREADY CONFIGURED IN THIS RUN"
+        return 0
+    fi
     payload=$(jq -nc --arg host "${GRAYLOG_FQDN}" --argjson port "${GRAYLOG_COLLECTOR_PORT}" \
         --arg offline "${GRAYLOG_COLLECTOR_OFFLINE_THRESHOLD}" \
         --arg visibility "${GRAYLOG_COLLECTOR_VISIBILITY_THRESHOLD}" \
@@ -479,19 +610,21 @@ collector_fleet () {
         || { fail "COULD NOT LIST THE COLLECTOR FLEETS (HTTP ${GL_LAST_STATUS:-000})"; return 1; }
     fleet_id=$(jq -r --arg name "${name}" '[.elements[]? | select(.name == $name)][0].id // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
 
-    if [[ -z ${fleet_id} ]]
+    if [[ -n ${fleet_id} ]]
     then
-        log info "CREATE COLLECTOR FLEET ${name^^}"
+        log info "COLLECTOR FLEET ${name^^} EXISTS (ID ${fleet_id})"
+    else
         payload=$(jq -nc --arg name "${name}" --arg description "${description}" '{name: $name, description: $description}')
         gl_api POST /collectors/fleets "${payload}" >/dev/null \
             || { fail "COULD NOT CREATE COLLECTOR FLEET ${name^^} (HTTP ${GL_LAST_STATUS:-000})"; return 1; }
         fleet_id=$(jq -r '.id // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
         [[ -n ${fleet_id} ]] || { fail "NO ID RETURNED FOR COLLECTOR FLEET ${name^^}"; return 1; }
+        log info "COLLECTOR FLEET ${name^^} CREATED (ID ${fleet_id})"
 
-        gl_try "ADD SOURCE TO COLLECTOR FLEET ${name^^}" POST "/collectors/fleets/${fleet_id}/sources" "${source}"
+        gl_try "ADD SOURCE $(jq -r '.name' <<<"${source}") TO COLLECTOR FLEET ${name^^}" \
+            POST "/collectors/fleets/${fleet_id}/sources" "${source}" || return 1
     fi
 
-    log info "COLLECTOR FLEET ${name^^} HAS ID ${fleet_id}"
     COLLECTOR_FLEET_ID=${fleet_id}
 }
 
@@ -503,9 +636,11 @@ create_enrollment_token () {
 
     payload=$(jq -nc --arg fleet "${1}" --arg name "${2}" --arg ttl "${3}" '{name: $name, fleet_id: $fleet, expires_in: $ttl}')
     gl_api POST /opamp/enrollment-tokens "${payload}" >/dev/null \
-        || { fail "COULD NOT CREATE A COLLECTOR ENROLLMENT TOKEN (HTTP ${GL_LAST_STATUS:-000})"; return 1; }
+        || { fail "COULD NOT CREATE A COLLECTOR ENROLLMENT TOKEN FOR FLEET ${1} (HTTP ${GL_LAST_STATUS:-000})"; return 1; }
     token=$(jq -r '.token // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
-    [[ -n ${token} ]] || { fail "NO COLLECTOR ENROLLMENT TOKEN RETURNED"; return 1; }
+    [[ -n ${token} ]] || { fail "NO COLLECTOR ENROLLMENT TOKEN RETURNED FOR FLEET ${1}"; return 1; }
+
+    log info "COLLECTOR ENROLLMENT TOKEN '${2}' CREATED (FLEET ${1}, VALID ${3}, EXPIRES $(jq -r '.expires_at // "never"' <<<"${GL_LAST_RESPONSE}" 2>/dev/null))"
     COLLECTOR_ENROLLMENT_TOKEN=${token}
 }
 
@@ -1069,7 +1204,7 @@ install_graylog_sidecar () {
     info "INSTALL GRAYLOG SIDECAR ON THIS HOST"
     if ! is_package_installed graylog-sidecar
     then
-        repo_dir=$(mktemp -d) || return 1
+        repo_dir=$(mktemp -d) || { fail "COULD NOT CREATE A TEMPORARY FOLDER"; return 1; }
         TMP_PATHS+=("${repo_dir}")
         download "https://packages.graylog2.org/repo/packages/${GRAYLOG_SIDECAR_REPO_DEB}" "${repo_dir}/${GRAYLOG_SIDECAR_REPO_DEB}" \
             && sudo dpkg -i "${repo_dir}/${GRAYLOG_SIDECAR_REPO_DEB}" >>"${LOG_FILE}" 2>&1 \
@@ -1126,7 +1261,7 @@ install_graylog_collector () {
     if ! is_package_installed graylog-collector
     then
         collector_deb="graylog-collector_${GRAYLOG_COLLECTOR_VERSION}-1_$(dpkg --print-architecture).deb"
-        repo_dir=$(mktemp -d) || return 1
+        repo_dir=$(mktemp -d) || { fail "COULD NOT CREATE A TEMPORARY FOLDER"; return 1; }
         TMP_PATHS+=("${repo_dir}")
         download_collector_asset "${collector_deb}" "${repo_dir}/${collector_deb}" \
             && apt_get install "${repo_dir}/${collector_deb}" \
@@ -1319,42 +1454,53 @@ EOF
 }
 
 restore_system () {
+    log warning "INSTALLATION STATE '$(cat "${GRAYLOG_STATE_FILE}" 2>/dev/null)': A PREVIOUS INSTALLATION DID NOT FINISH"
     warn "A PREVIOUS GRAYLOG INSTALLATION DID NOT FINISH - ITS TRACES WILL BE DELETED"
     warn "START THE INSTALLATION AGAIN AFTERWARDS"
     [[ -t 0 ]] || die "THE RESET MUST BE CONFIRMED INTERACTIVELY - RUN THIS SCRIPT FROM A TERMINAL"
     [[ -x ${GRAYLOG_RESET_SCRIPT} ]] || die "RESET SCRIPT ${GRAYLOG_RESET_SCRIPT} NOT FOUND - PLEASE RESTORE YOUR VM SNAPSHOT"
+    log info "HANDING OVER TO ${GRAYLOG_RESET_SCRIPT} (LOGS WITH TAG GRAYLOG-HELPER)"
     exec "${GRAYLOG_RESET_SCRIPT}" "${GRAYLOG_PATH}"
 }
 
+prepare_installation_folder () {
+    sudo mkdir -p "${GRAYLOG_PATH}" || { log err "COULD NOT CREATE ${GRAYLOG_PATH}"; return 1; }
+    write_state "started" || return 1
+    INSTALL_PHASE="install"
+    log info "INSTALLATION FOLDER ${GRAYLOG_PATH} READY"
+}
+
+# Tokens are created in subshells (command substitution), so the globals are set here
+create_api_tokens () {
+    GRAYLOG_ADMIN_TOKEN=$(create_user_token "${GRAYLOG_ADMIN}" 14) || return 1
+    GRAYLOG_SIDECAR_TOKEN=$(create_user_token "${GRAYLOG_SIDECAR_USER}" 730) || return 1
+    GL_AUTH="${GRAYLOG_ADMIN_TOKEN}:token"
+    log info "API TOKENS FOR ${GRAYLOG_ADMIN^^} AND ${GRAYLOG_SIDECAR_USER^^} READY"
+}
+
 run_installation () {
+    log info "BASE INSTALLATION STARTED BY ${INSTALL_USER^^} (INSTALLER VERSION ${GRAYLOG_VERSION})"
     [[ -t 1 ]] && clear
-    check_prerequisites
+    run_step --fatal "CHECK PREREQUISITES" check_prerequisites
 
     # Keep the sudo timestamp alive while the script runs
     ( while kill -0 "$$" 2>/dev/null; do sudo -n true; sleep 60; done ) >/dev/null 2>&1 &
     KEEPALIVE_PID=$!
 
-    update_system
-    read_user_input
-
-    sudo mkdir -p "${GRAYLOG_PATH}" || die "COULD NOT CREATE ${GRAYLOG_PATH}"
-    write_state "started" || die "COULD NOT WRITE ${GRAYLOG_STATE_FILE}"
-    INSTALL_PHASE="install"
-
-    install_docker
-    install_graylog_stack
-    initialize_datanodes
-    wait_for_graylog || die "GRAYLOG DID NOT BECOME AVAILABLE"
-
-    GRAYLOG_ADMIN_TOKEN=$(create_user_token "${GRAYLOG_ADMIN}" 14) || die "COULD NOT CREATE AN API TOKEN FOR ${GRAYLOG_ADMIN^^}"
-    GRAYLOG_SIDECAR_TOKEN=$(create_user_token "${GRAYLOG_SIDECAR_USER}" 730) || die "COULD NOT CREATE AN API TOKEN FOR ${GRAYLOG_SIDECAR_USER^^}"
-    GL_AUTH="${GRAYLOG_ADMIN_TOKEN}:token"
+    run_step --fatal "UPDATE SYSTEM" update_system
+    run_step --fatal "READ USER INPUT" read_user_input
+    run_step --fatal "PREPARE INSTALLATION FOLDER" prepare_installation_folder
+    run_step --fatal "INSTALL DOCKER" install_docker
+    run_step --fatal "INSTALL GRAYLOG STACK" install_graylog_stack
+    run_step --fatal "INITIALIZE DATA NODES" initialize_datanodes
+    run_step --fatal "WAIT FOR GRAYLOG" wait_for_graylog
+    run_step --fatal "CREATE API TOKENS" create_api_tokens
 
     run_step "CONFIGURE GRAYLOG" configure_graylog
 
     # The leader installs the content packs from /etc/graylog/server/contentpacks on startup
-    restart_containers "graylog1" || die "COULD NOT RESTART GRAYLOG1 (DETAILS: ${LOG_FILE})"
-    wait_for_graylog || die "GRAYLOG DID NOT BECOME AVAILABLE AFTER THE RESTART"
+    run_step --fatal "RESTART LEADER FOR CONTENT PACKS" restart_containers "graylog1"
+    run_step --fatal "WAIT FOR GRAYLOG AFTER RESTART" wait_for_graylog
 
     run_step "CONFIGURE SELF-MONITORING" configure_self_monitoring
     run_step "START ALL STREAMS" start_all_streams
@@ -1363,9 +1509,9 @@ run_installation () {
     run_step "CREATE WINDOWS SIDECAR PACKAGE" create_windows_sidecar_package
     run_step "CREATE WINDOWS COLLECTOR PACKAGE" create_windows_collector_package
 
-    finish_installation
-    remove_script
-    log info "BASE INSTALLATION FINISHED, WAITING FOR THE LICENSE"
+    run_step --fatal "FINISH INSTALLATION" finish_installation
+    run_step "REMOVE INSTALLER" remove_script
+    log info "BASE INSTALLATION FINISHED WITH ${#FAILED_ACTIONS[@]} NON-FATAL ERROR(S), WAITING FOR THE LICENSE"
 }
 
 ###############################################################################
@@ -1557,17 +1703,12 @@ finish_post_installation () {
     sudo rm -f "${GRAYLOG_CRON_SCRIPT}" || fail "COULD NOT REMOVE ${GRAYLOG_CRON_SCRIPT} - DELETE IT MANUALLY"
 }
 
-run_post_installation () {
-    local state=${1}
-
-    # Never run twice at the same time
-    exec 9>"${LOCK_FILE}" || die "COULD NOT OPEN ${LOCK_FILE}"
-    flock -n 9 || { log info "POST-INSTALLATION ALREADY RUNNING"; exit 0; }
-
+# Checks the admin token and Graylog; exits (retry with the next cron run) if Graylog is not ready
+check_post_installation () {
     GRAYLOG_ADMIN_TOKEN=$(sudo cat "${GRAYLOG_TOKEN_FILE}" 2>/dev/null)
     if [[ -z ${GRAYLOG_ADMIN_TOKEN} ]]
     then
-        log err "ADMIN TOKEN ${GRAYLOG_TOKEN_FILE} MISSING, STOPPING THE POST-INSTALLATION"
+        log err "ADMIN TOKEN ${GRAYLOG_TOKEN_FILE} MISSING, STOPPING THE POST-INSTALLATION FOR GOOD"
         write_state "finished"
         sudo rm -f "${GRAYLOG_CRON_SCRIPT}"
         exit 1
@@ -1581,32 +1722,47 @@ run_post_installation () {
     fi
     if ! gl_api GET /system >/dev/null
     then
-        [[ ${GL_LAST_STATUS} == "401" ]] || exit 0
-        log err "THE ADMIN TOKEN IS NO LONGER VALID (EXPIRED AFTER 14 DAYS?), STOPPING THE POST-INSTALLATION"
+        if [[ ${GL_LAST_STATUS} != "401" ]]
+        then
+            log warning "GRAYLOG API NOT READY (HTTP ${GL_LAST_STATUS:-000}), RETRYING WITH THE NEXT RUN"
+            exit 0
+        fi
+        log err "THE ADMIN TOKEN IS NO LONGER VALID (EXPIRED AFTER 14 DAYS?), STOPPING THE POST-INSTALLATION FOR GOOD"
         write_state "finished"
         sudo rm -f "${GRAYLOG_TOKEN_FILE}" "${GRAYLOG_CRON_SCRIPT}"
         exit 1
     fi
+    log info "ADMIN TOKEN VALID, GRAYLOG READY"
+}
+
+run_post_installation () {
+    local state=${1}
+
+    # Never run twice at the same time
+    exec 9>"${LOCK_FILE}" || die "COULD NOT OPEN ${LOCK_FILE}"
+    flock -n 9 || { log info "POST-INSTALLATION ALREADY RUNNING, NOTHING TO DO"; exit 0; }
+    log info "POST-INSTALLATION STARTED (STATE: ${state^^})"
+
+    run_step --fatal "CHECK POST-INSTALLATION PREREQUISITES" check_post_installation
 
     if [[ ${state} == "completed" ]]
     then
         require_license enterprise
-        restart_containers "graylog1 graylog2" || die "COULD NOT RESTART THE GRAYLOG CONTAINERS, RETRYING WITH THE NEXT RUN"
-        wait_for_graylog || die "GRAYLOG DID NOT COME BACK AFTER THE RESTART, RETRYING WITH THE NEXT RUN"
+        run_step --fatal "RESTART GRAYLOG FOR THE LICENSE" restart_containers "graylog1 graylog2"
+        run_step --fatal "WAIT FOR GRAYLOG AFTER RESTART" wait_for_graylog
 
         # Advance the state before the (non-idempotent) configuration steps
         write_state "enterprise" || die "COULD NOT WRITE ${GRAYLOG_STATE_FILE}, RETRYING WITH THE NEXT RUN"
         state="enterprise"
         run_step "CONFIGURE ENTERPRISE FEATURES" configure_enterprise
-        log info "ENTERPRISE CONFIGURATION FINISHED WITH ${#FAILED_ACTIONS[@]} FAILED ACTION(S)"
     fi
 
     if [[ ${state} == "enterprise" ]]
     then
         require_license security
         run_step "CONFIGURE SECURITY FEATURES" configure_security
-        finish_post_installation
-        log info "GRAYLOG INSTALLATION COMPLETELY FINISHED WITH ${#FAILED_ACTIONS[@]} FAILED ACTION(S)"
+        run_step "FINISH POST-INSTALLATION" finish_post_installation
+        log info "GRAYLOG INSTALLATION COMPLETELY FINISHED WITH ${#FAILED_ACTIONS[@]} NON-FATAL ERROR(S)"
     fi
 }
 
@@ -1622,6 +1778,7 @@ main () {
     trap 'exit 143' TERM
 
     state=$(cat "${GRAYLOG_STATE_FILE}" 2>/dev/null || true)
+    log info "RUN STARTED AS ${INSTALL_USER^^} FROM ${SCRIPT_PATH:-<stdin>} (STATE: ${state:-new})"
     case ${state} in
         "")                   run_installation ;;
         completed|enterprise) run_post_installation "${state}" ;;

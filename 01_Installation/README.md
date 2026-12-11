@@ -151,3 +151,20 @@ The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
 - **Clear-GraylogDatabase**: deletes all log messages, keeps the configuration.
 - **Update-GraylogContainers**: updates the Graylog containers node by node.
 - **Reset-GraylogInstallation**: removes the complete installation and reboots.
+
+## Troubleshooting
+
+Every function of the installer and of the helper scripts logs its result to syslog. Each line names the function chain it comes from and, for the installer, the installation step, e.g.
+
+    [ERR] [install_graylog_sidecar>tag_sidecar_configurations>gl_api @ INSTALL GRAYLOG SIDECAR ON HOST] API GET http://localhost/api/sidecar/configurations - HTTP 500
+
+| What | Command |
+|---|---|
+| Installer (base installation and hourly post-installation) | `journalctl -t GRAYLOG-INSTALLER` |
+| Failures only | `journalctl -t GRAYLOG-INSTALLER -p err` |
+| Step overview (start, result, duration) | `journalctl -t GRAYLOG-INSTALLER \| grep STEP` |
+| Where a run stopped | `journalctl -t GRAYLOG-INSTALLER \| grep -E "RUN (FINISHED\|ABORTED)"` |
+| Helper scripts | `journalctl -t GRAYLOG-HELPER` (add `-p err` for failures) |
+
+The installer also writes the same lines, plus the output of `apt-get` and `docker compose`, to `~/graylog-installer.log` (`/root/graylog-installer.log` for the hourly post-installation). Passwords and tokens are never logged.
+

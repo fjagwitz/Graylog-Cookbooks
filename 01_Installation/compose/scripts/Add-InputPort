@@ -21,18 +21,71 @@ readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
 readonly STREAM_CONF="${GRAYLOG_PATH}/nginx1/templates/stream.conf.template"
 readonly LOG_TAG="GRAYLOG-HELPER"
 readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly SCRIPT_NAME="${0##*/}"
+CLEANUP_PATHS=()
 
-info () { echo "[INFO] - $*"; logger -p user.info -t "${LOG_TAG}" -- "$*" 2>/dev/null; return 0; }
-die ()  { echo "[ERROR] - $*" >&2; logger -p user.err -t "${LOG_TAG}" -- "$*" 2>/dev/null; exit 1; }
-compose () { sudo docker compose -f "${COMPOSE_FILE}" "$@"; }
+# log PRIORITY MESSAGE... - syslog, tagged with script and function chain:
+#   journalctl -t GRAYLOG-HELPER          all helper script runs
+#   journalctl -t GRAYLOG-HELPER -p err   failures only
+log () {
+    local priority=${1} context="" i
+    shift
+    for (( i = 1; i < ${#FUNCNAME[@]}; i++ ))
+    do
+        case ${FUNCNAME[i]} in
+            log|info|warn|die|main) ;;
+            *) context="${FUNCNAME[i]}${context:+>${context}}" ;;
+        esac
+    done
+    logger -p "user.${priority}" -t "${LOG_TAG}" -- "[${SCRIPT_NAME}${context:+:${context}}] $*" 2>/dev/null
+    return 0
+}
+info () { echo "[INFO] - $*"; log info "$@"; }
+warn () { echo "[WARN] - $*" >&2; log warning "$@"; }
+die ()  { echo "[ERROR] - $*" >&2; log err "$@"; exit 1; }
 
+# compose ARGS... - docker compose for the stack; every call is logged with its result
+compose () {
+    local rc=0
+    sudo docker compose -f "${COMPOSE_FILE}" "$@" || rc=$?
+    if (( rc == 0 ))
+    then
+        log debug "docker compose $* - SUCCESS"
+    else
+        log err "docker compose $* - FAILED (RC ${rc})"
+    fi
+    return "${rc}"
+}
+
+# Final result of every run, also on unexpected exits; removes temporary paths
+on_exit () {
+    local rc=$?
+    (( ${#CLEANUP_PATHS[@]} == 0 )) || sudo rm -rf -- "${CLEANUP_PATHS[@]}" 2>/dev/null
+    if (( rc == 0 ))
+    then
+        log info "FINISHED SUCCESSFULLY (RUN BY ${RUN_BY})"
+    else
+        log err "FINISHED WITH ERROR (EXIT CODE ${rc}, RUN BY ${RUN_BY})"
+    fi
+}
+trap on_exit EXIT
+
+# is_published PORT - a check: the result is logged as info
 is_published () {
-    sudo grep -qE "^[[:space:]]*-[[:space:]]*\"?${1}:${1}(/udp)?\"?[[:space:]]*$" "${COMPOSE_FILE}"
+    if sudo grep -qE "^[[:space:]]*-[[:space:]]*\"?${1}:${1}(/udp)?\"?[[:space:]]*$" "${COMPOSE_FILE}"
+    then
+        log info "PORT ${1} IS PUBLISHED IN ${COMPOSE_FILE}"
+        return 0
+    fi
+    log info "PORT ${1} IS NOT PUBLISHED YET"
+    return 1
 }
 
 main () {
     local ports=${1-} port consent stamp tmp_compose tmp_stream
     local -a valid=()
+
+    log info "STARTED BY ${RUN_BY}${*:+ (ARGUMENTS: $*)}"
 
     sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
     [[ -f ${COMPOSE_FILE} && -f ${STREAM_CONF} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
@@ -62,8 +115,7 @@ main () {
 
     stamp="created by ${RUN_BY} on $(date '+%F %T')"
     tmp_compose=$(mktemp) && tmp_stream=$(mktemp) || die "COULD NOT CREATE TEMPORARY FILES"
-    # shellcheck disable=SC2064 # expand now: the variables are local to main
-    trap "rm -f -- '${tmp_compose}' '${tmp_stream}'" EXIT
+    CLEANUP_PATHS+=("${tmp_compose}" "${tmp_stream}")
 
     # Lines in the stream configuration are tagged '#::<port>' so Remove-InputPort finds them
     sudo cat "${COMPOSE_FILE}" | PORTS="${valid[*]}" STAMP="${stamp}" awk '
