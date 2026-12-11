@@ -56,12 +56,15 @@ readonly GRAYLOG_SIDECAR_REPO_DEB="graylog-sidecar-repository_1-5_all.deb"
 readonly GRAYLOG_SIDECAR_WINDOWS_TAGS=(evaluation windows applocker powershell defender rds forwarded ssh bpa bits)
 readonly BEATS_VERSION="8.19.23"
 
-# NXLog Community Edition for Windows (optional collector of the Sidecar), taken from the
-# Chocolatey package; the SHA-256 is the one of the MSI inside the package
+# NXLog Community Edition for Windows (optional collector of the Sidecar). NXLog does not
+# offer an unauthenticated download, so the MSI is taken from the Chocolatey package; if that
+# fails, from the package's source repository (pinned commit). Whatever the source, the MSI
+# must match NXLOG_MSI_SHA256 (MD5 31862B5F58BBD07C82FC5B3B507A3FD1 as published by NXLog).
 readonly NXLOG_VERSION="3.2.2329"
-readonly NXLOG_PACKAGE_URL="https://community.chocolatey.org/api/v2/package/nxlog/${NXLOG_VERSION}"
 readonly NXLOG_MSI="nxlog-ce-${NXLOG_VERSION}.msi"
 readonly NXLOG_MSI_SHA256="015D546D0B1A31CF10A6DD00D36F5E17503EAF45C164F73B6E578970C08DA082"
+readonly NXLOG_PACKAGE_URL="https://community.chocolatey.org/api/v2/package/nxlog/${NXLOG_VERSION}"
+readonly NXLOG_MIRROR_URL="https://raw.githubusercontent.com/nick4eva/Chocolatey-NxLog/0e157bea6509304d1bbbe9682bfd0ab7c8bd013c/tools/${NXLOG_MSI}"
 
 # Graylog Collector (host and Windows package)
 readonly GRAYLOG_COLLECTOR_VERSION="0.6.0"
@@ -1379,51 +1382,93 @@ install_graylog_collector () {
 
 # NXLog CE for Windows in ${GRAYLOG_SOURCES}/NXLog_CommunityEdition and, so that the
 # Sidecar's _install.cmd installs it together with the Sidecar, in Graylog_Sidecar.
-# The MSI comes from the Chocolatey package (a zip file) and is verified by SHA-256.
+# Sources, in this order, until one delivers an MSI with the expected SHA-256:
+#   1. Chocolatey package (a zip file): the MSI entry is searched by name, case-insensitive
+#      and with either path separator, so packaging differences do not matter
+#   2. the MSI from the package's source repository (pinned commit)
+# The folder always gets a README.txt: with the result, or with manual download instructions.
 create_nxlog_package () {
     local nxlog_folder="${GRAYLOG_SOURCES}/NXLog_CommunityEdition" sidecar_folder="${GRAYLOG_SOURCES}/Graylog_Sidecar"
-    local work_dir readme
+    local work_dir package msi entry used_source="" readme status
 
     info "ADD NXLOG CE ${NXLOG_VERSION} TO THE WINDOWS PACKAGES"
     work_dir=$(mktemp -d) || { fail "COULD NOT CREATE A TEMPORARY FOLDER"; return 1; }
     TMP_PATHS+=("${work_dir}")
+    package="${work_dir}/nxlog.nupkg"
+    msi="${work_dir}/${NXLOG_MSI}"
 
-    download "${NXLOG_PACKAGE_URL}" "${work_dir}/nxlog.nupkg" 0644 \
-        || { fail "DOWNLOAD OF THE NXLOG CE PACKAGE FAILED (${NXLOG_PACKAGE_URL})"; return 1; }
-
-    if ! unzip -joq "${work_dir}/nxlog.nupkg" "tools/${NXLOG_MSI}" -d "${work_dir}" >>"${LOG_FILE}" 2>&1
+    # Source 1: Chocolatey package
+    if download "${NXLOG_PACKAGE_URL}" "${package}" 0644
     then
-        fail "THE NXLOG CE PACKAGE DOES NOT CONTAIN tools/${NXLOG_MSI}"
-        return 1
+        if ! unzip -tq "${package}" >/dev/null 2>&1
+        then
+            # e.g. an HTML page of a CDN or proxy instead of the package
+            log err "CHOCOLATEY DID NOT RETURN A PACKAGE: $(file -b "${package}" 2>/dev/null | cut -c 1-80), STARTS WITH: $(head -c 120 "${package}" | tr -c '[:print:]' ' ')"
+        else
+            entry=$(unzip -Z1 "${package}" 2>/dev/null | grep -iE "(^|[/\\])${NXLOG_MSI//./\\.}\$" | head -n 1)
+            if [[ -z ${entry} ]]
+            then
+                log err "NO ${NXLOG_MSI} IN THE CHOCOLATEY PACKAGE (ENTRIES: $(unzip -Z1 "${package}" 2>/dev/null | tr '\n' ' '))"
+            # Wildcard and -C (ignore case): matches the entry with either path separator and any
+            # case, as packaging tools store it differently (e.g. tools\nxlog-ce-....msi)
+            elif unzip -C -p "${package}" "*${NXLOG_MSI}" >"${msi}" 2>>"${LOG_FILE}" && [[ -s ${msi} ]]
+            then
+                log info "EXTRACTED '${entry}' FROM THE CHOCOLATEY PACKAGE"
+                if sha256sum --quiet -c <<<"${NXLOG_MSI_SHA256}  ${msi}" >>"${LOG_FILE}" 2>&1
+                then
+                    used_source=${NXLOG_PACKAGE_URL}
+                else
+                    log err "CHECKSUM MISMATCH FOR ${NXLOG_MSI} FROM CHOCOLATEY (EXPECTED ${NXLOG_MSI_SHA256}, GOT $(sha256sum "${msi}" | cut -d ' ' -f 1))"
+                fi
+            else
+                log err "COULD NOT EXTRACT '${entry}' FROM THE CHOCOLATEY PACKAGE"
+            fi
+        fi
     fi
-    log info "EXTRACTED ${NXLOG_MSI} FROM THE NXLOG CE PACKAGE"
 
-    # sha256sum compares case-insensitively, the published value is upper case
-    if ! sha256sum --quiet -c <<<"${NXLOG_MSI_SHA256}  ${work_dir}/${NXLOG_MSI}" >>"${LOG_FILE}" 2>&1
+    # Source 2: package source repository (download verifies the SHA-256 itself)
+    if [[ -z ${used_source} ]]
     then
-        fail "CHECKSUM MISMATCH FOR ${NXLOG_MSI} (EXPECTED SHA-256 ${NXLOG_MSI_SHA256}, GOT $(sha256sum "${work_dir}/${NXLOG_MSI}" | cut -d ' ' -f 1))"
-        return 1
+        log warning "CHOCOLATEY DID NOT DELIVER A VERIFIED ${NXLOG_MSI}, TRYING ${NXLOG_MIRROR_URL}"
+        rm -f "${msi}"
+        download "${NXLOG_MIRROR_URL}" "${msi}" 0644 "${NXLOG_MSI_SHA256}" && used_source=${NXLOG_MIRROR_URL}
     fi
-    log info "SHA-256 OF ${NXLOG_MSI} VERIFIED"
-
-    if ! sudo install -m 0644 "${work_dir}/${NXLOG_MSI}" "${nxlog_folder}/${NXLOG_MSI}" \
-        || ! sudo install -m 0644 "${work_dir}/${NXLOG_MSI}" "${sidecar_folder}/${NXLOG_MSI}"
-    then
-        fail "COULD NOT COPY ${NXLOG_MSI} TO ${nxlog_folder} AND ${sidecar_folder}"
-        return 1
-    fi
-    log info "${NXLOG_MSI} COPIED TO ${nxlog_folder} AND ${sidecar_folder}"
 
     readme="${nxlog_folder}/README.txt"
-    printf '%s\n' "NXLog Community Edition ${NXLOG_VERSION} (${NXLOG_MSI}, SHA-256 ${NXLOG_MSI_SHA256})" \
-        "Source: ${NXLOG_PACKAGE_URL}" \
-        "Vendor: https://nxlog.co/downloads/nxlog-ce#nxlog-community-edition" \
-        "Integration instructions: https://docs.nxlog.co/integrate/graylog.html" \
+    if [[ -n ${used_source} ]]
+    then
+        log info "SHA-256 OF ${NXLOG_MSI} VERIFIED (SOURCE: ${used_source})"
+        if sudo install -m 0644 "${msi}" "${nxlog_folder}/${NXLOG_MSI}" \
+            && sudo install -m 0644 "${msi}" "${sidecar_folder}/${NXLOG_MSI}"
+        then
+            log info "${NXLOG_MSI} COPIED TO ${nxlog_folder} AND ${sidecar_folder}"
+            status="Included: ${NXLOG_MSI}, downloaded from ${used_source}"
+        else
+            fail "COULD NOT COPY ${NXLOG_MSI} TO ${nxlog_folder} AND ${sidecar_folder}"
+            used_source=""
+        fi
+    fi
+    if [[ -z ${used_source} ]]
+    then
+        status="NOT INCLUDED - the automatic download failed (details: journalctl -t ${LOG_TAG} | grep -i nxlog).
+Download ${NXLOG_MSI} from https://nxlog.co/downloads/nxlog-ce#nxlog-community-edition,
+check its SHA-256 (${NXLOG_MSI_SHA256}) and copy it into this folder and into Graylog_Sidecar."
+    fi
+
+    printf '%s\n' "NXLog Community Edition ${NXLOG_VERSION} for Windows" \
         "" \
-        "A copy of the MSI is in the Graylog_Sidecar folder: _install.cmd installs NXLog CE" \
-        "together with the Sidecar, which then runs NXLog (tag 'nxlog' in sidecar.yml)." \
+        "${status}" \
+        "" \
+        "SHA-256: ${NXLOG_MSI_SHA256}" \
+        "Vendor:  https://nxlog.co/downloads/nxlog-ce#nxlog-community-edition" \
+        "Graylog: https://docs.nxlog.co/integrate/graylog.html" \
+        "" \
+        "The MSI in the Graylog_Sidecar folder is installed by its _install.cmd together with" \
+        "the Sidecar, which then runs NXLog (tag 'nxlog' in sidecar.yml)." \
         | sudo tee "${readme}" >/dev/null && to_crlf "${readme}" \
-        || { fail "COULD NOT WRITE ${readme}"; return 1; }
+        || fail "COULD NOT WRITE ${readme}"
+
+    [[ -n ${used_source} ]] || { fail "NXLOG CE ${NXLOG_VERSION} COULD NOT BE DOWNLOADED FROM ANY SOURCE, SEE ${readme}"; return 1; }
 }
 
 # Windows package in ${GRAYLOG_SOURCES}/Graylog_Sidecar (SMB share "Graylog Useful Sources"):
