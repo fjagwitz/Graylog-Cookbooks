@@ -20,10 +20,6 @@
 #   finished    -> nothing left to do
 #==============================================================================
 
-# SC2024: redirects to the log file are meant to run as the calling user, not as root
-# SC2015: 'step && step || fail ...' is used on purpose as "run the chain, report any failure"
-# shellcheck disable=SC2024,SC2015
-
 set -o nounset
 set -o pipefail
 
@@ -79,8 +75,7 @@ readonly REQUIRED_MEMORY_GB=32
 readonly REQUIRED_OPT_GB=900
 readonly REQUIRED_VAR_GB=100
 
-readonly SCRIPT_DEPENDENCIES=(apt-utils bash-completion bind9-dnsutils btop ca-certificates curl cron dos2unix
-                              git iproute2 jq net-tools pwgen rsyslog tcpdump unzip vim)
+readonly SCRIPT_DEPENDENCIES=(apt-utils bash-completion bind9-dnsutils btop ca-certificates curl cron dos2unix git iproute2 jq net-tools pwgen rsyslog tcpdump unzip vim)
 
 # Wait loops: attempts x interval (seconds)
 readonly RETRY_ATTEMPTS=30   RETRY_INTERVAL=10      # API configuration steps, 5 minutes
