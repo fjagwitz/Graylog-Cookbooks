@@ -1316,7 +1316,8 @@ install_graylog_sidecar () {
 # following https://go2docs.graylog.org/current/getting_in_log_data/install_graylog_collector.htm
 # Graylog Collector on this host: ingest settings, fleet with journald source,
 # package, enrollment, service. All API calls use session authentication only. The collector enrolls through the local nginx
-# (OpAMP at /v1/opamp) and sends its data to ${GRAYLOG_FQDN}:${GRAYLOG_COLLECTOR_PORT}.
+# (OpAMP at /v1/opamp) and sends its data to ${GRAYLOG_FQDN}:${GRAYLOG_COLLECTOR_PORT}, which is published directly
+# on graylog1 (not through nginx), so Graylog sees the real client address as message source.
 install_graylog_collector () {
     local collector_deb repo_dir fleet_id attempt online=0
     local GL_AUTH=""   # no token authentication in this function, see use_session_auth

@@ -75,14 +75,6 @@ upstream graylog-forwarder-configuration {
     server graylog2:13302;
 }
 
-# Graylog Collector Ingest: mutual TLS between collector and Graylog, so TLS is passed through
-upstream graylog-collector-ingest {
-    zone graylog-collector-ingest 64k;
-    least_conn;
-    server graylog1:14401;
-    server graylog2:14401;
-}
-
 # ADDITIONAL UPSTREAM ENTRY
 
 
@@ -146,11 +138,6 @@ server {
 server {
     listen 13302;
     proxy_pass graylog-forwarder-configuration;
-}
-
-server {
-    listen 14401;
-    proxy_pass graylog-collector-ingest;
 }
 
 # ADDITIONAL SERVER ENTRY

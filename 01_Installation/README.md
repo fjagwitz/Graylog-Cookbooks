@@ -141,6 +141,8 @@ Both packages use TLS without certificate verification, because the evaluation c
 
 The Graylog host itself runs both agents as well: the Sidecar (tag `sidecar-self-monitoring`) and the Collector (fleet **Evaluation: Graylog Host**, systemd journal).
 
+**Collector data (port 14401) does not go through nginx.** Graylog takes the `source` of collector messages from the TCP connection, and this input supports neither the PROXY protocol nor forwarded-for headers. Behind nginx every message would show the nginx container as source, so the port is published directly on `graylog1`. Trade-off: collector data is not load-balanced and goes to `graylog1` only; if `graylog1` is down, collectors keep retrying and buffer up to 64 MiB on disk each; anything beyond that is dropped. Enrollment and control traffic (`/v1/opamp`) still goes through nginx on port 443.
+
 ## Helper Scripts
 
 The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
