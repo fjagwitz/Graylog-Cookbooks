@@ -111,6 +111,7 @@ GRAYLOG_SIDECAR_TOKEN=""
 COLLECTOR_INGEST_READY="false"
 COLLECTOR_FLEET_ID=""
 COLLECTOR_ENROLLMENT_TOKEN=""
+GRAYLOG_SESSION_ID=""
 INSTALL_PHASE=""
 CURRENT_STEP=""
 KEEPALIVE_PID=""
@@ -249,6 +250,7 @@ on_exit () {
     local exit_code=$? path action
 
     [[ -n ${KEEPALIVE_PID} ]] && kill "${KEEPALIVE_PID}" 2>/dev/null
+    end_session
 
     # Temporary files may have been touched by root; fall back to sudo without prompting
     for path in "${TMP_PATHS[@]}"
@@ -572,6 +574,73 @@ tag_sidecar_configurations () {
         return 1
     fi
     log info "TAG ${tag^^}: ALL ${tagged} CONFIGURATION(S) MATCHING '${name_regex}' TAGGED"
+}
+
+# start_session - logs in as the admin and sets GRAYLOG_SESSION_ID. The Graylog Collector
+# API is used with session authentication ("<session id>:session"), see use_session_auth.
+# A session of this run is reused while it is valid. The password goes to curl via stdin
+# and to jq via the environment, so it never shows up in the process list or the log.
+start_session () {
+    local payload session_id valid_until
+
+    if [[ -n ${GRAYLOG_SESSION_ID} ]]
+    then
+        if GL_AUTH="${GRAYLOG_SESSION_ID}:session" GL_EXPECTED_STATUS="401" gl_api GET /system/sessions >/dev/null \
+            && [[ $(jq -r '.is_valid' <<<"${GL_LAST_RESPONSE}" 2>/dev/null) == "true" ]]
+        then
+            log info "GRAYLOG SESSION OF THIS RUN IS STILL VALID, REUSING IT"
+            return 0
+        fi
+        log info "GRAYLOG SESSION OF THIS RUN EXPIRED, CREATING A NEW ONE"
+        GRAYLOG_SESSION_ID=""
+    fi
+
+    payload=$(GL_SESSION_USER="${GRAYLOG_ADMIN}" GL_SESSION_PASSWORD="${GRAYLOG_PASSWORD}" \
+        jq -nc '{username: env.GL_SESSION_USER, password: env.GL_SESSION_PASSWORD}')
+    # Login with username and password only: no token is sent along (GL_AUTH empty)
+    if ! GL_AUTH="" gl_api POST /system/sessions "${payload}" >/dev/null
+    then
+        fail "COULD NOT CREATE A GRAYLOG SESSION FOR ${GRAYLOG_ADMIN^^} (HTTP ${GL_LAST_STATUS:-000})"
+        return 1
+    fi
+
+    # Response format differs between versions: {"session_id": ...} or {"session": {"id": ...}}
+    session_id=$(jq -r '.session.id // .session_id // empty' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
+    valid_until=$(jq -r '.session.valid_until // .valid_until // "unknown"' <<<"${GL_LAST_RESPONSE}" 2>/dev/null)
+    if [[ -z ${session_id} ]]
+    then
+        fail "GRAYLOG RETURNED NO SESSION ID FOR ${GRAYLOG_ADMIN^^}"
+        return 1
+    fi
+
+    GRAYLOG_SESSION_ID=${session_id}
+    log info "GRAYLOG SESSION FOR ${GRAYLOG_ADMIN^^} CREATED (VALID UNTIL ${valid_until})"
+}
+
+# use_session_auth - switches the API calls of the calling function (and everything it calls)
+# to session authentication. The caller must declare 'local GL_AUTH=""' first: this removes
+# the admin token inside the caller (no call there can fall back to it), while the token
+# authentication of the rest of the installation stays untouched.
+use_session_auth () {
+    start_session || return 1
+    GL_AUTH="${GRAYLOG_SESSION_ID}:session"
+    log info "API AUTHENTICATION SWITCHED TO SESSION FOR ${FUNCNAME[1]}"
+}
+
+# end_session - logs out (called on exit); an open session would expire by itself
+end_session () {
+    if [[ -z ${GRAYLOG_SESSION_ID} ]]
+    then
+        log debug "NO GRAYLOG SESSION TO CLOSE"
+        return 0
+    fi
+    if GL_AUTH="${GRAYLOG_SESSION_ID}:session" gl_api DELETE /system/sessions >/dev/null
+    then
+        log info "GRAYLOG SESSION CLOSED"
+    else
+        log warning "COULD NOT CLOSE THE GRAYLOG SESSION (HTTP ${GL_LAST_STATUS:-000}), IT EXPIRES BY ITSELF"
+    fi
+    GRAYLOG_SESSION_ID=""
 }
 
 # Saving the collector settings initialises the collector CA and creates the ingest
@@ -1246,12 +1315,14 @@ install_graylog_sidecar () {
 
 # following https://go2docs.graylog.org/current/getting_in_log_data/install_graylog_collector.htm
 # Graylog Collector on this host: ingest settings, fleet with journald source,
-# package, enrollment, service. The collector enrolls through the local nginx
+# package, enrollment, service. All API calls use session authentication only. The collector enrolls through the local nginx
 # (OpAMP at /v1/opamp) and sends its data to ${GRAYLOG_FQDN}:${GRAYLOG_COLLECTOR_PORT}.
 install_graylog_collector () {
     local collector_deb repo_dir fleet_id attempt online=0
+    local GL_AUTH=""   # no token authentication in this function, see use_session_auth
 
     info "INSTALL GRAYLOG COLLECTOR ON THIS HOST"
+    use_session_auth || return 1
     configure_collector_ingest || return 1
     collector_fleet "${GRAYLOG_COLLECTOR_FLEET_HOST}" "Graylog Collector on the evaluation host itself" \
         '{"name":"Host Journal","description":"systemd journal of the Graylog evaluation host","enabled":true,"config":{"type":"journald","priority":"INFO"}}' \
@@ -1365,11 +1436,13 @@ create_windows_collector_package () {
     local target="${GRAYLOG_SOURCES}/Graylog_Collector"
     local collector_msi="graylog-collector-${GRAYLOG_COLLECTOR_VERSION}.msi"
     local enrollment_file="${target}/collector-enrollment.conf"
+    local GL_AUTH=""   # no token authentication in this function, see use_session_auth
 
     info "CREATE WINDOWS PACKAGE FOR GRAYLOG COLLECTOR"
     download_collector_asset "${collector_msi}" "${target}/${collector_msi}" \
         || { fail "DOWNLOAD OF GRAYLOG COLLECTOR FOR WINDOWS FAILED"; return 1; }
 
+    use_session_auth || return 1
     configure_collector_ingest || return 1
     collector_fleet "${GRAYLOG_COLLECTOR_FLEET_WINDOWS}" "Windows systems enrolled with the evaluation package" \
         '{"name":"Windows Event Log","description":"Default Windows event log channels","enabled":true,"config":{"type":"windows_event_log","include_default_channels":true}}' \
