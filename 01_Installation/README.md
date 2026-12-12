@@ -135,7 +135,6 @@ The installer prepares two ready-to-use packages in `\\<fqdn>\Graylog Useful Sou
 | Folder | Contents | Result |
 |---|---|---|
 | **Graylog_Sidecar** | Sidecar MSI, `sidecar.yml` (server URL, API token, evaluation tags), Filebeat/Winlogbeat standalone, NXLog CE MSI | `_install.cmd` installs NXLog CE and the Sidecar and starts the Sidecar; it picks up the Windows configurations of the content packs. `_uninstall.cmd` removes both. |
-| **NXLog_CommunityEdition** | NXLog CE MSI (from the Chocolatey package, or from the package's source repository if Chocolatey fails; SHA-256 verified either way), `README.txt` | Reference copy for manual installation; the Sidecar package uses its own copy. If no source works, `README.txt` explains the manual download. |
 | **Graylog_Collector** | Collector MSI (SHA-256 verified), `collector-enrollment.conf` (endpoint and enrollment token) | `_install.cmd` installs the Collector unattended and enrolls it in the fleet **Evaluation: Windows Hosts** (Windows Event Log). `_uninstall.cmd` removes it including its enrollment state. |
 
 Both packages use TLS without certificate verification, because the evaluation certificate is self-signed. Once a trusted certificate is in place, set `tls_skip_verify: false` in `sidecar.yml` and empty `ENROLLINSECURETLS` in `collector-enrollment.conf`. The Collector enrollment token is valid for 30 days; create a new one under _System > Collectors_ if needed. Both files contain secrets: keep the share restricted.
