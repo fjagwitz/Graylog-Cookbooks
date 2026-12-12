@@ -1603,7 +1603,7 @@ create_windows_collector_package () {
 }
 
 # Asset import: role with the asset permissions only, a Graylog service account with that role,
-# an API token for it, and Import-Assets configured with URL (https://<FQDN>) and token. The
+# an API token for it, and Import-Assets configured with URL (http://localhost) and token. The
 # cron job is added by the post-installation once Graylog Security is licensed (see
 # schedule_asset_import): without the license the asset API does not exist.
 configure_asset_import () {
@@ -1664,22 +1664,22 @@ configure_asset_import () {
     token=$(create_user_token "${GRAYLOG_ASSET_IMPORT_USER}" "${GRAYLOG_ASSET_IMPORT_TOKEN_DAYS}") \
         || { fail "COULD NOT CREATE AN API TOKEN FOR ${GRAYLOG_ASSET_IMPORT_USER^^}"; return 1; }
 
-    # Write URL, token and TLS setting into the CFG_ block. The token only passes through
+    # Write URL and token into the CFG_ block. The script runs on this host and talks to Graylog
+    # through the local nginx (port 80, no TLS, no proxy). The token only passes through
     # printf (a shell builtin) and a pipe, so it never appears on a command line.
     new_script="${script}.new"
     sudo cat -- "${script}" | while IFS= read -r line || [[ -n ${line} ]]
     do
         case ${line} in
-            CFG_GRAYLOG_URL=*)   printf 'CFG_GRAYLOG_URL="https://%s"   # set by the Graylog installer\n' "${GRAYLOG_FQDN}" ;;
+            CFG_GRAYLOG_URL=*)   printf 'CFG_GRAYLOG_URL="http://localhost"   # set by the Graylog installer\n' ;;
             CFG_GRAYLOG_TOKEN=*) printf 'CFG_GRAYLOG_TOKEN="%s"   # service account %s, set by the Graylog installer\n' "${token}" "${GRAYLOG_ASSET_IMPORT_USER}" ;;
-            CFG_INSECURE=*)      printf 'CFG_INSECURE=true            # the evaluation certificate is self-signed\n' ;;
             *)                   printf '%s\n' "${line}" ;;
         esac
     done | ( umask 077 && sudo tee "${new_script}" >/dev/null )
     unset token
 
     if [[ $(sudo grep -c -e '^CFG_GRAYLOG_TOKEN="CHANGE_ME"' -e '^CFG_GRAYLOG_TOKEN=""' "${new_script}") != "0" ]] \
-        || ! sudo grep -qxF "CFG_GRAYLOG_URL=\"https://${GRAYLOG_FQDN}\"   # set by the Graylog installer" "${new_script}" \
+        || ! sudo grep -qxF 'CFG_GRAYLOG_URL="http://localhost"   # set by the Graylog installer' "${new_script}" \
         || ! sudo bash -n "${new_script}" 2>>"${LOG_FILE}"
     then
         sudo rm -f -- "${new_script}"
@@ -1689,7 +1689,7 @@ configure_asset_import () {
     sudo chown root:root "${new_script}" && sudo chmod 0700 "${new_script}" && sudo mv -f -- "${new_script}" "${script}" \
         || { sudo rm -f -- "${new_script}"; fail "COULD NOT REPLACE ${script}"; return 1; }
 
-    log info "IMPORT-ASSETS CONFIGURED: URL https://${GRAYLOG_FQDN}, TOKEN OF ${GRAYLOG_ASSET_IMPORT_USER^^} (VALID ${GRAYLOG_ASSET_IMPORT_TOKEN_DAYS} DAYS)"
+    log info "IMPORT-ASSETS CONFIGURED: URL http://localhost, TOKEN OF ${GRAYLOG_ASSET_IMPORT_USER^^} (VALID ${GRAYLOG_ASSET_IMPORT_TOKEN_DAYS} DAYS)"
 }
 
 finish_installation () {

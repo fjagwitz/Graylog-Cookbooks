@@ -161,7 +161,7 @@ The installer prepares **Import-Assets** completely:
 
 - a role **Evaluation Asset Importer** with only `asset:create`, `asset:edit`, `asset:delete`, plus `asset:read` and `graylog_security:read`, which every asset access needs (the script also reads assets to find the ones to update)
 - a Graylog service account **graylog-asset-import** with only this role; it is used solely through an API token (valid 730 days)
-- `CFG_GRAYLOG_URL` (`https://<fqdn>`), `CFG_GRAYLOG_TOKEN` (the service account's token) and `CFG_INSECURE=true` (self-signed evaluation certificate) written into the script, which is `root:root 0700` because it contains the token
+- `CFG_GRAYLOG_URL` (`http://localhost`: the script runs on the Graylog host and uses the local nginx) and `CFG_GRAYLOG_TOKEN` (the service account's token) written into the script, which is `root:root 0700` because it contains the token
 
 The asset data folder contains **example_assets_import.txt**: rename it to `.csv` to import its example assets. Lines starting with `#` (comments) and blank lines are ignored by the import and kept unchanged when the script writes the Asset IDs back.
 
