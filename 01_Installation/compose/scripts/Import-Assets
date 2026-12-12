@@ -71,6 +71,9 @@
 #             TimeZone, AssetId (managed by this script)
 #   Delimiter (; , TAB |) and encoding (UTF-8, UTF-16, Windows-1252) are
 #   detected automatically.
+#   Comment lines (first non-blank character "#") and blank lines are ignored,
+#   before the header as well as between data rows; on write-back they are
+#   kept unchanged. A data row must therefore not start with "#".
 #
 # Priority:
 #   From the CSV column "Priority": Low|Medium|High|Critical, 1-4 or
@@ -725,7 +728,21 @@ sed -i '1s/^\xEF\xBB\xBF//; s/\r$//' "$WORK_FILE"
 
 mapfile -t CSV_LINES < "$WORK_FILE"
 (( ${#CSV_LINES[@]} > 0 )) || die "File is empty."
-header=${CSV_LINES[0]}
+
+# Comment line: first non-blank character is "#". Comments and blank lines are skipped
+# (before the header and between data rows) and written back unchanged.
+is_comment() { [[ $1 =~ ^[[:space:]]*# ]]; }
+
+HEADER_IDX=-1
+for i in "${!CSV_LINES[@]}"; do
+  [[ -z ${CSV_LINES[$i]//[[:space:]]/} ]] && continue
+  is_comment "${CSV_LINES[$i]}" && continue
+  HEADER_IDX=$i; break
+done
+(( HEADER_IDX >= 0 )) || die "File contains no header line (only comments or blank lines)."
+readonly HEADER_IDX
+(( HEADER_IDX > 0 )) && dbg "Skipped ${HEADER_IDX} comment/blank line(s) before the header (header in line $((HEADER_IDX + 1)))"
+header=${CSV_LINES[$HEADER_IDX]}
 readonly HEADER_LINE="$header"   # untouched copy, used for write-back
 
 # Delimiter: ; , TAB or | (whichever occurs most in the header)
@@ -780,10 +797,11 @@ write_back() {
   : > "$OUT_FILE"
   for i in "${!CSV_LINES[@]}"; do
     line=${CSV_LINES[$i]}
-    (( i == 0 )) && line=$HEADER_LINE
-    if [[ -n ${line//[[:space:]]/} ]]; then
+    (( i == HEADER_IDX )) && line=$HEADER_LINE
+    # Lines before the header, comments and blank lines are written back as they are
+    if (( i >= HEADER_IDX )) && [[ -n ${line//[[:space:]]/} ]] && ! is_comment "$line"; then
       parse_csv_line "$line"
-      if (( i == 0 )); then
+      if (( i == HEADER_IDX )); then
         $ADD_ID_COL && FIELDS[$ID_IDX]=$ID_COLUMN_NAME
         # Safety check: the new header must be the old header (+ AssetId)
         if (( ${#FIELDS[@]} != expected_cols )) \
@@ -880,10 +898,11 @@ trap 'say ""; INTERRUPTED=true; warn "Interrupted - saving Asset IDs created so 
 # -----------------------------------------------------------------------------
 # Main loop
 # -----------------------------------------------------------------------------
-for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
+for (( li=HEADER_IDX+1; li<${#CSV_LINES[@]}; li++ )); do
   line=${CSV_LINES[$li]}
   line_no=$((li + 1))
   [[ -z ${line//[[:space:]]/} ]] && continue
+  is_comment "$line" && continue
   (( LIMIT > 0 && total >= LIMIT )) && break
   ((total++))
 

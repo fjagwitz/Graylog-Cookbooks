@@ -91,6 +91,8 @@ readonly GRAYLOG_ASSET_IMPORT_ROLE="Evaluation Asset Importer"
 readonly GRAYLOG_ASSET_IMPORT_PERMISSIONS=(asset:create asset:edit asset:delete asset:read graylog_security:read)
 readonly GRAYLOG_ASSET_IMPORT_TOKEN_DAYS=730
 readonly GRAYLOG_ASSET_IMPORT_CRON="/etc/cron.d/graylog-import-assets"
+readonly GRAYLOG_ASSET_DATA="${GRAYLOG_PATH}/assetdata"
+readonly GRAYLOG_ASSET_EXAMPLE="example_assets_import.txt"
 
 # Minimum system requirements
 readonly REQUIRED_OS="ubuntu"
@@ -1008,6 +1010,23 @@ install_graylog_stack () {
     (( ${#items[@]} > 0 )) || die "THE CLONED REPOSITORY DOES NOT CONTAIN 01_Installation/compose"
     sudo cp -R "${items[@]}" "${GRAYLOG_PATH}/" || die "COULD NOT COPY THE STACK FILES TO ${GRAYLOG_PATH}"
     [[ -f ${GRAYLOG_COMPOSE_FILE} ]] || die "${GRAYLOG_COMPOSE_FILE} NOT FOUND"
+
+    # Example for the asset import (SMB share for asset data). Moved before the CRLF conversion
+    # of the sources, so it arrives unchanged. Import-Assets only reads *.csv: the example stays
+    # inert until it is renamed. root:root 0644 meets the script's checks for asset files.
+    if [[ -f ${GRAYLOG_SOURCES}/${GRAYLOG_ASSET_EXAMPLE} ]]
+    then
+        if sudo mv -f -- "${GRAYLOG_SOURCES}/${GRAYLOG_ASSET_EXAMPLE}" "${GRAYLOG_ASSET_DATA}/${GRAYLOG_ASSET_EXAMPLE}" \
+            && sudo chown root:root "${GRAYLOG_ASSET_DATA}/${GRAYLOG_ASSET_EXAMPLE}" \
+            && sudo chmod 0644 "${GRAYLOG_ASSET_DATA}/${GRAYLOG_ASSET_EXAMPLE}"
+        then
+            log info "MOVED ${GRAYLOG_ASSET_EXAMPLE} TO ${GRAYLOG_ASSET_DATA}"
+        else
+            fail "COULD NOT MOVE ${GRAYLOG_ASSET_EXAMPLE} TO ${GRAYLOG_ASSET_DATA}"
+        fi
+    else
+        log warning "${GRAYLOG_ASSET_EXAMPLE} NOT FOUND IN THE REPOSITORY, NO ASSET EXAMPLE IN ${GRAYLOG_ASSET_DATA}"
+    fi
 
     # Windows scripts and lookup tables are read on Windows: CRLF line endings
     sudo find "${GRAYLOG_SOURCES}" "${GRAYLOG_PATH}/lookuptables" -type f \
