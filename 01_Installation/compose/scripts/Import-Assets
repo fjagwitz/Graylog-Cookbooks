@@ -56,7 +56,6 @@
 #       --create-only      Never update; rows with an AssetId are skipped
 #       --force-update     Send updates even if nothing changed
 #       --no-writeback     Do not write Asset IDs back into the CSV
-#       --keep-hostnames   Use the HostName column as-is (see note below)
 #   -q, --quiet            No console output (systemd/cron); syslog only.
 #                          Fatal errors are still printed to stderr.
 #       --no-syslog        Do not send anything to syslog
@@ -71,10 +70,6 @@
 #             TimeZone, AssetId (managed by this script)
 #   Delimiter (; , TAB |) and encoding (UTF-8, UTF-16, Windows-1252) are
 #   detected automatically.
-#   Comment lines (first non-blank character "#", also as quoted field "#...)
-#   and blank lines are ignored,
-#   before the header as well as between data rows; on write-back they are
-#   kept unchanged. A data row must therefore not start with "#".
 #
 # Priority:
 #   From the CSV column "Priority": Low|Medium|High|Critical, 1-4 or
@@ -98,9 +93,9 @@
 #             authentication failed (single-file mode), 130 = interrupted
 #
 # Note on hostnames:
-#   If HostName does not start with AssetName (copy/paste error), the FQDN
-#   is rebuilt as <AssetName>.<domain-of-HostName> and a warning is logged.
-#   Use --keep-hostnames to disable this.
+#   HostName is sent exactly as given in the CSV; it does not have to match
+#   AssetName. If two assets in one file have the same HostName, a
+#   data_check warning is logged (Graylog matches logs to assets by hostname).
 # =============================================================================
 
 set -uo pipefail
@@ -148,7 +143,6 @@ LIMIT=0
 INSECURE=$CFG_INSECURE
 WITH_CUSTOM_FIELDS=true
 WITH_GEO=true
-FIX_HOSTNAMES=true
 CREATE_ONLY=false
 FORCE_UPDATE=false
 WRITEBACK=true
@@ -260,8 +254,61 @@ parse_csv_line() {
   FIELDS+=("$field")
 }
 
+# Join FIELDS[] back into one line, in the quoting style of the source file:
+#  QUOTE_ALL=true  -> non-empty fields quoted, empty fields left bare ("a",,"b")
+#  QUOTE_ALL=false -> quote only when needed
+serialize_fields() {
+  local out="" f i
+  for i in "${!FIELDS[@]}"; do
+    f=${FIELDS[$i]}
+    if [[ -n $f ]] && { $QUOTE_ALL || [[ $f == *"$DELIM"* || $f == *'"'* ]]; }; then
+      f="\"${f//\"/\"\"}\""
+    fi
+    (( i > 0 )) && out+=$DELIM
+    out+=$f
+  done
+  printf '%s' "$out"
+}
+
 # Normalize a column name: lowercase, letters/digits only
 norm_key() { local k=${1,,}; printf '%s' "${k//[^a-z0-9]/}"; }
+
+# Strip leading/trailing whitespace incl. tabs, CR and non-breaking spaces
+# (U+00A0, often found in Excel exports)
+trim() {
+  local v=$1 nbsp=$'\xc2\xa0'
+  v=${v//$nbsp/ }
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+# Split a cell with several values ("a, b; c | d" or "a b") into SPLIT[]
+split_list() {
+  local v
+  SPLIT=()
+  IFS=$',;| \t' read -r -a SPLIT <<<"$(trim "$1")"
+  local -a out=()
+  for v in ${SPLIT[@]+"${SPLIT[@]}"}; do [[ -n $v ]] && out+=("$v"); done
+  SPLIT=(${out[@]+"${out[@]}"})
+}
+
+# Valid IPv4 (each octet 0-255) or IPv6 address?
+is_valid_ip() {
+  local ip=$1 o
+  if [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+    return 0
+  fi
+  # IPv6: hex groups and colons (optionally an embedded IPv4), at most one "::"
+  [[ $ip == *:* && $ip =~ ^[0-9A-Fa-f:.]{2,45}$ ]] || return 1
+  local dbl=${ip//[^:]/}; [[ $ip != *:::* ]] || return 1
+  local rest=${ip/::/}; [[ $rest != *::* ]] || return 1
+  (( ${#dbl} <= 7 ))
+}
+
+# JSON array from the remaining arguments
+json_array() { (( $# )) && printf '%s\n' "$@" | jq -R . | jq -sc . || printf '[]'; }
 
 # Priority label/number -> 1..4 (returns 1 if not recognized)
 priority_to_num() {
@@ -309,7 +356,7 @@ while [[ $# -gt 0 ]]; do
     --create-only)       CREATE_ONLY=true ;;
     --force-update)      FORCE_UPDATE=true ;;
     --no-writeback)      WRITEBACK=false ;;
-    --keep-hostnames)    FIX_HOSTNAMES=false ;;
+    --keep-hostnames)    ;;   # obsolete: HostName is always used as-is
     -q|--quiet)          QUIET=true ;;
     --no-syslog)         USE_SYSLOG=false ;;
     -*)                  err "Unknown option: $1"; usage 1 ;;
@@ -668,10 +715,8 @@ update_asset() {
 if ! $DRY_RUN; then
   dbg "Checking connection to ${GRAYLOG_URL} ..."
   api GET "/api/system"
-  # 403: the token is valid, but its user may not read the system overview (needs
-  # system:read) - e.g. a service account with asset permissions only. That is enough.
   case $HTTP in
-    200|403) $QUIET || ok_console "Connected and authenticated."; slog debug "event=message msg=$(kv "Connected and authenticated.")" ;;
+    200) $QUIET || ok_console "Connected and authenticated."; slog debug "event=message msg=$(kv "Connected and authenticated.")" ;;
     000) die_global "Cannot reach ${GRAYLOG_URL} - ${CURL_ERR:-no response}" ;;
     401) die_global "Authentication failed (HTTP 401) - check GRAYLOG_TOKEN." ;;
     *)   die_global "Unexpected HTTP ${HTTP} from ${GRAYLOG_URL}/api/system" ;;
@@ -713,22 +758,8 @@ sed -i '1s/^\xEF\xBB\xBF//; s/\r$//' "$WORK_FILE"
 
 mapfile -t CSV_LINES < "$WORK_FILE"
 (( ${#CSV_LINES[@]} > 0 )) || die "File is empty."
-
-# Comment line: first non-blank character is "#", also inside quotes ("#...), as spreadsheet
-# programs save a comment line as quoted fields. Comments and blank lines are skipped
-# (before the header and between data rows) and written back unchanged.
-is_comment() { [[ $1 =~ ^[[:space:]]*\"?# ]]; }
-
-HEADER_IDX=-1
-for i in "${!CSV_LINES[@]}"; do
-  [[ -z ${CSV_LINES[$i]//[[:space:]]/} ]] && continue
-  is_comment "${CSV_LINES[$i]}" && continue
-  HEADER_IDX=$i; break
-done
-(( HEADER_IDX >= 0 )) || die "File contains no header line (only comments or blank lines)."
-readonly HEADER_IDX
-(( HEADER_IDX > 0 )) && dbg "Skipped ${HEADER_IDX} comment/blank line(s) before the header (header in line $((HEADER_IDX + 1)))"
-header=${CSV_LINES[$HEADER_IDX]}
+header=${CSV_LINES[0]}
+readonly HEADER_LINE="$header"   # untouched copy, used for write-back
 
 # Delimiter: ; , TAB or | (whichever occurs most in the header)
 DELIM=";"; best=0
@@ -765,152 +796,73 @@ else
   ID_IDX=$HEADER_COUNT;   ADD_ID_COL=true
 fi
 
-col() { local idx=${COL[$(norm_key "$1")]:-}; [[ -n $idx ]] && printf '%s' "${FIELDS[$idx]:-}"; }
+col() { local idx=${COL[$(norm_key "$1")]:-}; [[ -n $idx ]] && trim "${FIELDS[$idx]:-}"; }
 
 # -----------------------------------------------------------------------------
 # Write Asset IDs back into the CSV (runs on exit, also after Ctrl-C)
 # -----------------------------------------------------------------------------
 WRITTEN=false
-
-# Quote one value in the quoting style of the source file:
-#  QUOTE_ALL=true (header quoted) -> non-empty values quoted; otherwise only when needed
-csv_value() {
-  local f=$1
-  if [[ -n $f ]] && { $QUOTE_ALL || [[ $f == *"$DELIM"* || $f == *'"'* ]]; }; then
-    f="\"${f//\"/\"\"}\""
-  fi
-  printf '%s' "$f"
-}
-
-# set_field_in_line LINE INDEX VALUE
-#   Prints LINE with field INDEX replaced by VALUE. Every other byte of the line stays as
-#   it is (quoting, spacing, empty fields). A row with fewer fields is padded with empty
-#   fields first. Quotes are respected like in parse_csv_line.
-set_field_in_line() {
-  local line=$1 idx=$2 value start=0 i ch inq=false field=0 pad=""
-  value=$(csv_value "$3")
-  for (( i=0; i<${#line}; i++ )); do
-    ch=${line:i:1}
-    if $inq; then
-      if [[ $ch == '"' ]]; then
-        if [[ ${line:i+1:1} == '"' ]]; then ((i++)); else inq=false; fi
-      fi
-    elif [[ $ch == '"' ]]; then
-      inq=true
-    elif [[ $ch == "$DELIM" ]]; then
-      (( field == idx )) && break
-      ((field++)); start=$((i + 1))
-    fi
-  done
-  if (( field < idx )); then
-    while (( field < idx )); do pad+=$DELIM; ((field++)); done
-    printf '%s%s%s' "$line" "$pad" "$value"
-  else
-    printf '%s%s%s' "${line:0:start}" "$value" "${line:i}"
-  fi
-}
-
-# verify_writeback - compares the new content ($OUT_FILE) with the source, line by line:
-#   - lines before the header, comments and blank lines: byte-identical
-#   - header and data rows: every field identical, except the AssetId field, which must
-#     hold the expected value (new ID, or the ID/empty value it had before)
-# Prints the first difference and returns 1 if anything else changed.
-verify_writeback() {
-  local i k n src out expected
-  local -a out_lines a b
-  mapfile -t out_lines < <(sed 's/\r$//' "$OUT_FILE")
-  if (( ${#out_lines[@]} != ${#CSV_LINES[@]} )); then
-    printf 'line count %s instead of %s' "${#out_lines[@]}" "${#CSV_LINES[@]}"; return 1
-  fi
-  for i in "${!CSV_LINES[@]}"; do
-    src=${CSV_LINES[$i]}; out=${out_lines[$i]}
-    if (( i < HEADER_IDX )) || [[ -z ${src//[[:space:]]/} ]] || is_comment "$src"; then
-      [[ $out == "$src" ]] || { printf 'line %s (comment/blank) changed' "$((i + 1))"; return 1; }
-      continue
-    fi
-    parse_csv_line "$src"; a=("${FIELDS[@]}")
-    parse_csv_line "$out"; b=("${FIELDS[@]}")
-    if (( i == HEADER_IDX )); then
-      expected=$ID_COLUMN_NAME; $ADD_ID_COL || expected=${a[$ID_IDX]:-}
-    elif [[ -n ${NEW_ID[$i]+x} ]]; then
-      expected=${NEW_ID[$i]}
-    else
-      expected=${a[$ID_IDX]:-}
-    fi
-    n=${#a[@]}; (( ${#b[@]} > n )) && n=${#b[@]}
-    for (( k=0; k<n; k++ )); do
-      if (( k == ID_IDX )); then
-        [[ ${b[$k]:-} == "$expected" ]] || { printf 'line %s: AssetId is "%s", expected "%s"' "$((i + 1))" "${b[$k]:-}" "$expected"; return 1; }
-      elif [[ ${b[$k]:-} != "${a[$k]:-}" ]]; then
-        printf 'line %s, field %s changed' "$((i + 1))" "$((k + 1))"; return 1
-      fi
-    done
-  done
-}
-
-# Write Asset IDs back into the CSV. Only the AssetId values change (and the header gains
-# an AssetId column if it had none); every other line and field keeps its original text.
-# Order: build -> verify -> backup -> write in place -> verify on disk (else restore backup)
 write_back() {
   $WRITEBACK && ! $WRITTEN || return 0
   WRITTEN=true
   (( ${#NEW_ID[@]} > 0 )) || return 0
 
-  local i line eol="" backup changed=0 problem ids_list
+  local i line eol="" backup expected_cols out_lines=0
   $SRC_CRLF && eol=$'\r'
-  ids_list=$(for k in $(printf '%s\n' "${!NEW_ID[@]}" | sort -n); do printf '%s:%s ' "$((k + 1))" "${NEW_ID[$k]}"; done)
-
+  expected_cols=$HEADER_COUNT; $ADD_ID_COL && ((expected_cols++))
   : > "$OUT_FILE"
   for i in "${!CSV_LINES[@]}"; do
     line=${CSV_LINES[$i]}
-    if (( i == HEADER_IDX )); then
-      $ADD_ID_COL && line=$(set_field_in_line "$line" "$ID_IDX" "$ID_COLUMN_NAME")
-    elif [[ -n ${NEW_ID[$i]+x} ]]; then
-      line=$(set_field_in_line "$line" "$ID_IDX" "${NEW_ID[$i]}")
+    (( i == 0 )) && line=$HEADER_LINE
+    if [[ -n ${line//[[:space:]]/} ]]; then
+      parse_csv_line "$line"
+      if (( i == 0 )); then
+        $ADD_ID_COL && FIELDS[$ID_IDX]=$ID_COLUMN_NAME
+        # Safety check: the new header must be the old header (+ AssetId)
+        if (( ${#FIELDS[@]} != expected_cols )) \
+           || [[ -z ${COL[$(norm_key AssetName)]+x} ]] \
+           || [[ $(norm_key "${FIELDS[${COL[$(norm_key AssetName)]}]}") != "assetname" ]] \
+           || [[ ${FIELDS[$ID_IDX]} != "$ID_COLUMN_NAME" && $(norm_key "${FIELDS[$ID_IDX]}") != "$ID_KEY" ]]; then
+          $QUIET || err_console "Header check failed - CSV NOT updated. Asset IDs of this run: $(for k in "${!NEW_ID[@]}"; do printf 'line %s=%s ' "$((k+1))" "${NEW_ID[$k]}"; done)"
+          slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "header check failed, CSV not updated") ids_list=$(kv "$(for k in "${!NEW_ID[@]}"; do printf '%s:%s ' "$((k+1))" "${NEW_ID[$k]}"; done)")"
+          return 1
+        fi
+      else
+        while (( ${#FIELDS[@]} <= ID_IDX )); do FIELDS+=(""); done
+        [[ -n ${NEW_ID[$i]+x} ]] && FIELDS[$ID_IDX]=${NEW_ID[$i]}
+      fi
+      line=$(serialize_fields)
     fi
-    [[ $line == "${CSV_LINES[$i]}" ]] || ((changed++))
     printf '%s%s\n' "$line" "$eol" >> "$OUT_FILE"
+    ((out_lines++))
   done
 
-  # 1. Nothing but the AssetIds may differ - otherwise leave the CSV alone
-  if ! problem=$(verify_writeback); then
-    $QUIET || err_console "Write-back check failed ($problem) - CSV NOT updated. Asset IDs of this run (line:id): $ids_list"
-    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "check failed: $problem; CSV not updated") ids_list=$(kv "$ids_list")"
+  # Safety check: same number of lines as the source
+  if (( out_lines != ${#CSV_LINES[@]} )); then
+    $QUIET || err_console "Line count check failed ($out_lines vs ${#CSV_LINES[@]}) - CSV NOT updated."
+    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") msg=$(kv "line count check failed, CSV not updated")"
     return 1
   fi
 
-  # 2. Original encoding, BOM and line endings
-  {
-    printf '%s' "$SRC_BOM"
-    if [[ $SRC_ENC == UTF-8 ]]; then cat "$OUT_FILE"
-    else iconv -f UTF-8 -t "$SRC_ENC" "$OUT_FILE"; fi
-  } > "${OUT_FILE}.enc" || {
-    $QUIET || err_console "Could not encode the new content to $SRC_ENC - CSV NOT updated."
-    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") msg=$(kv "encoding to $SRC_ENC failed; CSV not updated") ids_list=$(kv "$ids_list")"
-    rm -f "${OUT_FILE}.enc"; return 1
-  }
-
-  # 3. Backup of the unchanged source
   backup="${CSV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
   local n=1 base=$backup
   while [[ -e $backup ]]; do backup="${base}-$((n++))"; done
   if ! cp -p "$CSV_FILE" "$backup"; then
-    $QUIET || err_console "Could not create backup $backup - CSV NOT updated."
-    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "backup failed, CSV not updated") ids_list=$(kv "$ids_list")"
-    rm -f "${OUT_FILE}.enc"; return 1
+    $QUIET || err "Could not create backup $backup - CSV NOT updated."
+    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "backup failed, CSV not updated")"
+    return 1
   fi
 
-  # 4. Write in place (keeps owner, permissions and inode) and 5. check the result on disk
-  if cat "${OUT_FILE}.enc" > "$CSV_FILE" && cmp -s "${OUT_FILE}.enc" "$CSV_FILE"; then
-    $QUIET || ok_console "Wrote ${#NEW_ID[@]} Asset ID(s) to $CSV_FILE - ${changed} line(s) changed, all other lines untouched (backup: $backup)"
-    slog notice "event=csv_writeback status=ok file=$(kv "$CSV_FILE") backup=$(kv "$backup") ids=${#NEW_ID[@]} lines_changed=${changed} lines_total=${#CSV_LINES[@]}"
-  elif cat "$backup" > "$CSV_FILE" && cmp -s "$backup" "$CSV_FILE"; then
-    $QUIET || err_console "Writing $CSV_FILE failed - original restored from $backup. Asset IDs of this run (line:id): $ids_list"
-    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") backup=$(kv "$backup") msg=$(kv "write failed, original restored from backup") ids_list=$(kv "$ids_list")"
-  else
-    $QUIET || err_console "Writing $CSV_FILE failed and the restore failed too - the original is in $backup"
-    slog crit "event=csv_writeback status=failed file=$(kv "$CSV_FILE") backup=$(kv "$backup") msg=$(kv "write and restore failed, original in backup") ids_list=$(kv "$ids_list")"
-  fi
+  # Re-encode to the original encoding and write in place (keeps permissions)
+  {
+    printf '%s' "$SRC_BOM"
+    if [[ $SRC_ENC == UTF-8 ]]; then cat "$OUT_FILE"
+    else iconv -f UTF-8 -t "$SRC_ENC" "$OUT_FILE"; fi
+  } > "${OUT_FILE}.enc" && cat "${OUT_FILE}.enc" > "$CSV_FILE" \
+    && { $QUIET || ok_console "Wrote ${#NEW_ID[@]} Asset ID(s) to $CSV_FILE (backup: $backup)"
+         slog notice "event=csv_writeback status=ok file=$(kv "$CSV_FILE") backup=$(kv "$backup") ids=${#NEW_ID[@]}"; } \
+    || { $QUIET || err_console "Writing Asset IDs to $CSV_FILE failed - original kept in $backup"
+         slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") backup=$(kv "$backup") ids=${#NEW_ID[@]}"; }
   rm -f "${OUT_FILE}.enc"
 }
 
@@ -961,11 +913,10 @@ trap 'say ""; INTERRUPTED=true; warn "Interrupted - saving Asset IDs created so 
 # -----------------------------------------------------------------------------
 # Main loop
 # -----------------------------------------------------------------------------
-for (( li=HEADER_IDX+1; li<${#CSV_LINES[@]}; li++ )); do
+for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
   line=${CSV_LINES[$li]}
   line_no=$((li + 1))
   [[ -z ${line//[[:space:]]/} ]] && continue
-  is_comment "$line" && continue
   (( LIMIT > 0 && total >= LIMIT )) && break
   ((total++))
 
@@ -984,24 +935,33 @@ for (( li=HEADER_IDX+1; li<${#CSV_LINES[@]}; li++ )); do
   (( ID_IDX < ${#FIELDS[@]} )) && asset_id=${FIELDS[$ID_IDX]}
   asset_id=${asset_id//[[:space:]]/}
 
-  hostname=$(col HostName)
-  ip=$(col IpAddress)
+  # Hostnames: one or several per cell, used as-is (only trimmed)
+  split_list "$(col HostName)"; hostnames=(${SPLIT[@]+"${SPLIT[@]}"})
+  hostname=${hostnames[0]:-}
+
+  # IP addresses: one or several per cell; invalid ones are reported and left out
+  split_list "$(col IpAddress)"
+  ips=()
+  for v in ${SPLIT[@]+"${SPLIT[@]}"}; do
+    if is_valid_ip "$v"; then
+      ips+=("$v")
+    else
+      report warning data_check "$name" "$asset_id" "$line_no" "Line $line_no: '$v' is not a valid IP address - left out."
+    fi
+  done
+  ip=${ips[0]:-}
   serial=$(col SerialNumber)
   inv=$(col InventoryNumber)
   role=$(col ComputerRole)
 
-  if $FIX_HOSTNAMES && [[ -n $hostname ]]; then
-    short=${hostname%%.*}
-    if [[ ${short,,} != "${name,,}" ]]; then
-      domain=""; [[ $hostname == *.* ]] && domain=".${hostname#*.}"
-      fixed="${name}${domain}"
-      report warning data_check "$name" "$asset_id" "$line_no" "Line $line_no: HostName '$hostname' does not match AssetName '$name' - using '$fixed'."
-      hostname=$fixed
-    fi
-  fi
-  [[ -n $hostname && -n ${SEEN_HOST[$hostname]+x} ]] && \
-    report warning data_check "$name" "$asset_id" "$line_no" "Line $line_no: hostname '$hostname' already used by ${SEEN_HOST[$hostname]}."
-  [[ -n $hostname ]] && SEEN_HOST[$hostname]=$name
+  # HostName is used as-is. Warn if another asset in this file has the same
+  # hostname (compared case-insensitively, like DNS names).
+  for h in ${hostnames[@]+"${hostnames[@]}"}; do
+    host_key=${h,,}
+    [[ -n ${SEEN_HOST[$host_key]+x} && ${SEEN_HOST[$host_key]} != "$name" ]] && \
+      report warning data_check "$name" "$asset_id" "$line_no" "Line $line_no: hostname '$h' already used by ${SEEN_HOST[$host_key]}."
+    SEEN_HOST[$host_key]=$name
+  done
 
   [[ -n $serial && -n ${SEEN_SERIAL[$serial]+x} ]] && \
     report warning data_check "$name" "$asset_id" "$line_no" "Line $line_no: SerialNumber '$serial' already used by ${SEEN_SERIAL[$serial]}."
@@ -1032,8 +992,8 @@ for (( li=HEADER_IDX+1; li<${#CSV_LINES[@]}; li++ )); do
     --argjson prio    "$priority" \
     --arg categories  "$categories" \
     --arg owner       "$(col Owner)" \
-    --arg ip          "$ip" \
-    --arg hostname    "$hostname" \
+    --argjson ips       "$(json_array ${ips[@]+"${ips[@]}"})" \
+    --argjson hostnames "$(json_array ${hostnames[@]+"${hostnames[@]}"})" \
     --argjson withcf  "$WITH_CUSTOM_FIELDS" \
     --argjson withgeo "$WITH_GEO" \
     --arg inv   "$inv" \
@@ -1063,8 +1023,8 @@ for (( li=HEADER_IDX+1; li<${#CSV_LINES[@]}; li++ )); do
       details: {
         type:          "machine",
         owner:         $owner,
-        ip_addresses:  (if $ip == "" then [] else [$ip] end),
-        hostnames:     (if $hostname == "" then [] else [$hostname] end),
+        ip_addresses:  $ips,
+        hostnames:     $hostnames,
         mac_addresses: []
       }
     }
