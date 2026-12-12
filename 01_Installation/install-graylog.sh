@@ -1818,7 +1818,7 @@ configure_enterprise () {
 configure_security () {
     local attempt ai_enabled="" definitions skip id title
     local illuminate_processing='["05dc479f-9659-476b-b888-9fdaae3a7777","7b319ad0-352c-48b9-b7d9-877fc1720164"]'
-    local illuminate_spotlight='["10da1609-54b1-4e73-8757-a5326379ad26","5289b02d-ebb9-4c93-baf8-baf05e1c138b","0a9389f4-d3c0-4d8f-8025-0f29ff0355d7","90e37be0-d112-44f8-afe7-eadcafbe4ba3","fd45efec-c972-4616-a9e2-d68930ce9478"]'
+    local illuminate_spotlight='["10da1609-54b1-4e73-8757-a5326379ad26","5289b02d-ebb9-4c93-baf8-baf05e1c138b","0a9389f4-d3c0-4d8f-8025-0f29ff0355d7","90e37be0-d112-44f8-afe7-eadcafbe4ba3","fd45efec-c972-4616-a9e2-d68930ce9478","5289b02d-ebb9-4c93-baf8-baf05e1c138b"]'
     local -a disabled_events=(
         "DNS traffic to unapproved DNS Server (Security Core: Perimeter)"
         "Excessive Outbound Connections from Single Host (Security Core: Endpoint)"
