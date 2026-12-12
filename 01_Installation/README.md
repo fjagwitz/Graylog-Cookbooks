@@ -154,6 +154,17 @@ The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
 - **Clear-GraylogDatabase**: deletes all log messages, keeps the configuration.
 - **Update-GraylogContainers**: updates the Graylog containers node by node.
 - **Reset-GraylogInstallation**: removes the complete installation and reboots.
+- **Import-Assets**: imports machine assets from CSV files in `/opt/graylog/assetdata` (SMB share for asset data) into Graylog Security. Runs as root only (`sudo Import-Assets --dry-run` to test).
+
+## Asset Import
+
+The installer prepares **Import-Assets** completely:
+
+- a role **Evaluation Asset Importer** with only `asset:create`, `asset:edit`, `asset:delete`, plus `asset:read` and `graylog_security:read`, which every asset access needs (the script also reads assets to find the ones to update)
+- a Graylog service account **graylog-asset-import** with only this role; it is used solely through an API token (valid 730 days)
+- `CFG_GRAYLOG_URL` (`https://<fqdn>`), `CFG_GRAYLOG_TOKEN` (the service account's token) and `CFG_INSECURE=true` (self-signed evaluation certificate) written into the script, which is `root:root 0700` because it contains the token
+
+Once the **Security license** is active, the post-installation runs the script once as a test and then schedules it every five minutes (`/etc/cron.d/graylog-import-assets`). Before that the asset API does not exist. Logs: `journalctl -t graylog-asset-import`.
 
 ## Troubleshooting
 

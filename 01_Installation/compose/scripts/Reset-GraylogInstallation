@@ -90,7 +90,7 @@ main () {
     info "RESET OF THE GRAYLOG INSTALLATION STARTED BY ${RUN_BY^^}"
 
     # Stop the post-installation first, so it cannot run against a half-removed stack
-    sudo rm -f /etc/cron.hourly/install-graylog /etc/cron.daily/Create-ConfigurationDump
+    sudo rm -f /etc/cron.hourly/install-graylog /etc/cron.daily/Create-ConfigurationDump /etc/cron.d/graylog-import-assets
 
     if [[ -f ${COMPOSE_FILE} ]] && command -v docker >/dev/null 2>&1
     then

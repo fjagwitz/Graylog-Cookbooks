@@ -680,8 +680,10 @@ update_asset() {
 if ! $DRY_RUN; then
   dbg "Checking connection to ${GRAYLOG_URL} ..."
   api GET "/api/system"
+  # 403: the token is valid, but its user may not read the system overview (needs
+  # system:read) - e.g. a service account with asset permissions only. That is enough.
   case $HTTP in
-    200) $QUIET || ok_console "Connected and authenticated."; slog debug "event=message msg=$(kv "Connected and authenticated.")" ;;
+    200|403) $QUIET || ok_console "Connected and authenticated."; slog debug "event=message msg=$(kv "Connected and authenticated.")" ;;
     000) die_global "Cannot reach ${GRAYLOG_URL} - ${CURL_ERR:-no response}" ;;
     401) die_global "Authentication failed (HTTP 401) - check GRAYLOG_TOKEN." ;;
     *)   die_global "Unexpected HTTP ${HTTP} from ${GRAYLOG_URL}/api/system" ;;

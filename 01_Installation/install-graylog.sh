@@ -81,6 +81,17 @@ readonly GRAYLOG_COLLECTOR_FLEET_WINDOWS="Evaluation: Windows Hosts"
 # Lifetime of the enrollment token shipped with the Windows package (ISO-8601 duration)
 readonly GRAYLOG_COLLECTOR_WINDOWS_TOKEN_TTL="P30D"
 
+# Asset import (Import-Assets, every five minutes once Graylog Security is licensed). The
+# service account gets exactly the asset permissions; asset:read and graylog_security:read
+# are part of every asset access (same as Graylog's built-in "Asset Manager" role), and the
+# script reads assets to find the ones it updates.
+readonly GRAYLOG_ASSET_IMPORT_SCRIPT="${GRAYLOG_PATH}/scripts/Import-Assets"
+readonly GRAYLOG_ASSET_IMPORT_USER="graylog-asset-import"
+readonly GRAYLOG_ASSET_IMPORT_ROLE="Evaluation Asset Importer"
+readonly GRAYLOG_ASSET_IMPORT_PERMISSIONS=(asset:create asset:edit asset:delete asset:read graylog_security:read)
+readonly GRAYLOG_ASSET_IMPORT_TOKEN_DAYS=730
+readonly GRAYLOG_ASSET_IMPORT_CRON="/etc/cron.d/graylog-import-assets"
+
 # Minimum system requirements
 readonly REQUIRED_OS="ubuntu"
 readonly REQUIRED_CPU_CORES=8
@@ -1063,6 +1074,12 @@ install_graylog_stack () {
         || die "COULD NOT WRITE ${GRAYLOG_PATH}/samba/users.conf"
 
     sudo find "${GRAYLOG_PATH}/scripts" -maxdepth 1 -type f -exec chmod 0755 {} + || fail "COULD NOT MAKE THE HELPER SCRIPTS EXECUTABLE"
+    # Import-Assets will hold an API token and refuses to run unless it is root:root 0700
+    if [[ -f ${GRAYLOG_ASSET_IMPORT_SCRIPT} ]]
+    then
+        sudo chown root:root "${GRAYLOG_ASSET_IMPORT_SCRIPT}" && sudo chmod 0700 "${GRAYLOG_ASSET_IMPORT_SCRIPT}" \
+            || fail "COULD NOT RESTRICT ${GRAYLOG_ASSET_IMPORT_SCRIPT} TO ROOT"
+    fi
 
     info "PULL AND START THE CONTAINERS"
     compose pull --quiet >>"${LOG_FILE}" 2>&1 || die "PULLING THE CONTAINER IMAGES FAILED (DETAILS: ${LOG_FILE})"
@@ -1566,6 +1583,96 @@ create_windows_collector_package () {
     to_crlf "${enrollment_file}"
 }
 
+# Asset import: role with the asset permissions only, a Graylog service account with that role,
+# an API token for it, and Import-Assets configured with URL (https://<FQDN>) and token. The
+# cron job is added by the post-installation once Graylog Security is licensed (see
+# schedule_asset_import): without the license the asset API does not exist.
+configure_asset_import () {
+    local script=${GRAYLOG_ASSET_IMPORT_SCRIPT} folder role_path payload password token new_script line
+
+    info "CONFIGURE THE ASSET IMPORT"
+    sudo test -f "${script}" || { fail "${script} NOT FOUND (MISSING IN THE REPOSITORY?)"; return 1; }
+
+    # The script runs as root and checks that nobody else can change it: the script must be
+    # root:root 0700, every folder above it root-owned and not writable by group/others
+    sudo chown root:root "${script}" && sudo chmod 0700 "${script}" \
+        || { fail "COULD NOT RESTRICT ${script} TO ROOT"; return 1; }
+    folder=$(dirname "${script}")
+    while [[ ${folder} != "/" ]]
+    do
+        [[ $(stat -c %u "${folder}") == "0" ]] || { fail "${folder} IS NOT OWNED BY ROOT, IMPORT-ASSETS WOULD REFUSE TO RUN"; return 1; }
+        sudo chmod go-w "${folder}" || { fail "COULD NOT REMOVE GROUP/OTHER WRITE PERMISSION FROM ${folder}"; return 1; }
+        folder=$(dirname "${folder}")
+    done
+    log info "PERMISSIONS OF ${script} AND ITS FOLDERS MEET THE SCRIPT'S CHECKS"
+
+    # Role: created, or reset to exactly these permissions if it already exists
+    role_path="/roles/$(jq -rn --arg name "${GRAYLOG_ASSET_IMPORT_ROLE}" '$name | @uri')"
+    payload=$(jq -nc --arg name "${GRAYLOG_ASSET_IMPORT_ROLE}" \
+        --arg description "Create, update and delete assets (service account ${GRAYLOG_ASSET_IMPORT_USER}, Import-Assets)" \
+        '{name: $name, description: $description, permissions: $ARGS.positional, read_only: false}' \
+        --args "${GRAYLOG_ASSET_IMPORT_PERMISSIONS[@]}")
+    if GL_EXPECTED_STATUS="404" gl_api GET "${role_path}" >/dev/null
+    then
+        gl_try "RESET ROLE ${GRAYLOG_ASSET_IMPORT_ROLE^^} TO ${GRAYLOG_ASSET_IMPORT_PERMISSIONS[*]}" PUT "${role_path}" "${payload}" || return 1
+    elif [[ ${GL_LAST_STATUS} == "404" ]]
+    then
+        gl_try "CREATE ROLE ${GRAYLOG_ASSET_IMPORT_ROLE^^} (${GRAYLOG_ASSET_IMPORT_PERMISSIONS[*]})" POST /roles "${payload}" || return 1
+    else
+        fail "COULD NOT CHECK FOR ROLE ${GRAYLOG_ASSET_IMPORT_ROLE^^} (HTTP ${GL_LAST_STATUS:-000})"
+        return 1
+    fi
+
+    # Service account: no interactive login; the random password is required by the API,
+    # but never stored - the account is only used through its API token
+    if GL_EXPECTED_STATUS="404" gl_api GET "/users/${GRAYLOG_ASSET_IMPORT_USER}" >/dev/null
+    then
+        log info "SERVICE ACCOUNT ${GRAYLOG_ASSET_IMPORT_USER^^} EXISTS, KEEPING IT"
+    elif [[ ${GL_LAST_STATUS} == "404" ]]
+    then
+        password=$(pwgen -s -c -n -y 40 1) || { fail "COULD NOT GENERATE A PASSWORD FOR THE SERVICE ACCOUNT"; return 1; }
+        payload=$(GL_SERVICE_PASSWORD="${password}" jq -nc --arg username "${GRAYLOG_ASSET_IMPORT_USER}" \
+            --arg email "${GRAYLOG_ASSET_IMPORT_USER}@${GRAYLOG_FQDN}" --arg role "${GRAYLOG_ASSET_IMPORT_ROLE}" \
+            '{username: $username, password: env.GL_SERVICE_PASSWORD, email: $email, first_name: "Asset",
+              last_name: "Import", roles: [$role], permissions: [], service_account: true}')
+        unset password
+        gl_try "CREATE SERVICE ACCOUNT ${GRAYLOG_ASSET_IMPORT_USER^^} (ROLE: ${GRAYLOG_ASSET_IMPORT_ROLE})" POST /users "${payload}" || return 1
+    else
+        fail "COULD NOT CHECK FOR SERVICE ACCOUNT ${GRAYLOG_ASSET_IMPORT_USER^^} (HTTP ${GL_LAST_STATUS:-000})"
+        return 1
+    fi
+
+    token=$(create_user_token "${GRAYLOG_ASSET_IMPORT_USER}" "${GRAYLOG_ASSET_IMPORT_TOKEN_DAYS}") \
+        || { fail "COULD NOT CREATE AN API TOKEN FOR ${GRAYLOG_ASSET_IMPORT_USER^^}"; return 1; }
+
+    # Write URL, token and TLS setting into the CFG_ block. The token only passes through
+    # printf (a shell builtin) and a pipe, so it never appears on a command line.
+    new_script="${script}.new"
+    sudo cat -- "${script}" | while IFS= read -r line || [[ -n ${line} ]]
+    do
+        case ${line} in
+            CFG_GRAYLOG_URL=*)   printf 'CFG_GRAYLOG_URL="https://%s"   # set by the Graylog installer\n' "${GRAYLOG_FQDN}" ;;
+            CFG_GRAYLOG_TOKEN=*) printf 'CFG_GRAYLOG_TOKEN="%s"   # service account %s, set by the Graylog installer\n' "${token}" "${GRAYLOG_ASSET_IMPORT_USER}" ;;
+            CFG_INSECURE=*)      printf 'CFG_INSECURE=true            # the evaluation certificate is self-signed\n' ;;
+            *)                   printf '%s\n' "${line}" ;;
+        esac
+    done | ( umask 077 && sudo tee "${new_script}" >/dev/null )
+    unset token
+
+    if [[ $(sudo grep -c -e '^CFG_GRAYLOG_TOKEN="CHANGE_ME"' -e '^CFG_GRAYLOG_TOKEN=""' "${new_script}") != "0" ]] \
+        || ! sudo grep -qxF "CFG_GRAYLOG_URL=\"https://${GRAYLOG_FQDN}\"   # set by the Graylog installer" "${new_script}" \
+        || ! sudo bash -n "${new_script}" 2>>"${LOG_FILE}"
+    then
+        sudo rm -f -- "${new_script}"
+        fail "COULD NOT WRITE URL AND TOKEN INTO ${script} (CFG_ BLOCK MISSING OR CHANGED?)"
+        return 1
+    fi
+    sudo chown root:root "${new_script}" && sudo chmod 0700 "${new_script}" && sudo mv -f -- "${new_script}" "${script}" \
+        || { sudo rm -f -- "${new_script}"; fail "COULD NOT REPLACE ${script}"; return 1; }
+
+    log info "IMPORT-ASSETS CONFIGURED: URL https://${GRAYLOG_FQDN}, TOKEN OF ${GRAYLOG_ASSET_IMPORT_USER^^} (VALID ${GRAYLOG_ASSET_IMPORT_TOKEN_DAYS} DAYS)"
+}
+
 finish_installation () {
     local cluster_id marker="# graylog-installer: helper scripts"
 
@@ -1682,6 +1789,7 @@ run_installation () {
     run_step "INSTALL GRAYLOG COLLECTOR ON HOST" install_graylog_collector
     run_step "CREATE WINDOWS SIDECAR PACKAGE" create_windows_sidecar_package
     run_step "CREATE WINDOWS COLLECTOR PACKAGE" create_windows_collector_package
+    run_step "CONFIGURE ASSET IMPORT" configure_asset_import
 
     run_step --fatal "FINISH INSTALLATION" finish_installation
     run_step "REMOVE INSTALLER" remove_script
@@ -1856,6 +1964,37 @@ configure_security () {
         <<<"${definitions}" 2>/dev/null)
 }
 
+# Runs Import-Assets once to check URL, token and permissions, then schedules it every five
+# minutes. Called once Graylog Security is licensed: before, the asset API does not exist.
+schedule_asset_import () {
+    local script=${GRAYLOG_ASSET_IMPORT_SCRIPT} rc=0
+
+    sudo test -x "${script}" || { fail "${script} NOT FOUND OR NOT EXECUTABLE, ASSET IMPORT NOT SCHEDULED"; return 1; }
+    if sudo grep -q '^CFG_GRAYLOG_TOKEN="CHANGE_ME"' "${script}"
+    then
+        fail "${script} HAS NO API TOKEN (STEP 'CONFIGURE ASSET IMPORT' FAILED?), ASSET IMPORT NOT SCHEDULED"
+        return 1
+    fi
+
+    # Test run: the script logs itself with tag graylog-asset-import
+    sudo "${script}" -q >>"${LOG_FILE}" 2>&1 || rc=$?
+    case ${rc} in
+        0) log info "IMPORT-ASSETS TEST RUN SUCCESSFUL" ;;
+        2) log warning "IMPORT-ASSETS TEST RUN: SOME ASSETS OR FILES FAILED (CHECK: journalctl -t graylog-asset-import)" ;;
+        *) fail "IMPORT-ASSETS TEST RUN FAILED (EXIT CODE ${rc}, CHECK: journalctl -t graylog-asset-import), ASSET IMPORT NOT SCHEDULED"
+           return 1 ;;
+    esac
+
+    printf '%s\n' "# Graylog asset import from ${GRAYLOG_PATH}/assetdata, set up by the Graylog installer" \
+        "SHELL=/bin/bash" \
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin" \
+        "*/5 * * * * root ${script} -q" \
+        | sudo tee "${GRAYLOG_ASSET_IMPORT_CRON}" >/dev/null \
+        && sudo chown root:root "${GRAYLOG_ASSET_IMPORT_CRON}" && sudo chmod 0644 "${GRAYLOG_ASSET_IMPORT_CRON}" \
+        || { fail "COULD NOT CREATE ${GRAYLOG_ASSET_IMPORT_CRON}"; return 1; }
+    log info "ASSET IMPORT SCHEDULED EVERY FIVE MINUTES (${GRAYLOG_ASSET_IMPORT_CRON})"
+}
+
 finish_post_installation () {
     local token_ids token_id
 
@@ -1935,6 +2074,7 @@ run_post_installation () {
     then
         require_license security
         run_step "CONFIGURE SECURITY FEATURES" configure_security
+        run_step "SCHEDULE ASSET IMPORT" schedule_asset_import
         run_step "FINISH POST-INSTALLATION" finish_post_installation
         log info "GRAYLOG INSTALLATION COMPLETELY FINISHED WITH ${#FAILED_ACTIONS[@]} NON-FATAL ERROR(S)"
     fi
