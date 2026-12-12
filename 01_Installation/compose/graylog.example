@@ -96,3 +96,7 @@ GRAYLOG_PROMETHEUS_EXPORTER_BIND_ADDRESS = "0.0.0.0"
 ## Graylog RCF Anomaly Detection Feature Flag Activation
 #
 GRAYLOG_ANOMALY_DETECTION_ENABLE_FULL_RCF_DEFINITION_EDIT = "true"
+
+## Graylog Onboarding Feature - not necessary for Evaluations
+#
+GRAYLOG_FEATURE_ONBOARDING_EXPERIENCE=off
