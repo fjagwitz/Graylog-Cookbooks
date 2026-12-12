@@ -62,21 +62,64 @@ on_exit () {
 }
 trap on_exit EXIT
 
-# graylog_alive SERVICE - Graylog API check inside the container. Called while waiting,
-# so "not alive yet" is expected and only logged as debug
+# graylog_alive SERVICE - is Graylog in this container up? Reads the container's health status
+# (the Graylog image checks its API every 10 seconds), so nothing runs inside the container.
+# Only without a health check: ask the API inside the container, with stdin from /dev/null
+# ("docker compose exec" forwards stdin and can otherwise wait for it) and a hard time limit.
+# Called while waiting: "not up yet" is expected and only logged as debug.
 graylog_alive () {
-    if [[ $(sudo docker compose -f "${COMPOSE_FILE}" exec -T "${1}" curl -s --max-time 5 http://localhost:9000/api/system/lbstatus 2>/dev/null) == "ALIVE" ]]
+    local container health answer=""
+
+    container=$(sudo docker compose -f "${COMPOSE_FILE}" ps -q "${1}" </dev/null 2>/dev/null)
+    if [[ -z ${container} ]]
     then
-        log info "${1^^} IS ALIVE"
-        return 0
+        log debug "${1^^}: NO RUNNING CONTAINER YET"
+        return 1
     fi
-    log debug "${1^^} IS NOT ALIVE YET"
+    health=$(sudo docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${container}" </dev/null 2>/dev/null)
+
+    case ${health} in
+        healthy)
+            log info "${1^^} IS UP (CONTAINER HEALTHY)"
+            return 0 ;;
+        "")
+            answer=$(sudo timeout 15 docker compose -f "${COMPOSE_FILE}" exec -T "${1}" \
+                curl -s --max-time 5 http://localhost:9000/api/system/lbstatus </dev/null 2>/dev/null)
+            if [[ ${answer} == "ALIVE" ]]
+            then
+                log info "${1^^} IS UP (LBSTATUS ALIVE)"
+                return 0
+            fi
+            log debug "${1^^} IS NOT UP YET (LBSTATUS: ${answer:-no answer})" ;;
+        *)
+            log debug "${1^^} IS NOT UP YET (CONTAINER ${health^^})" ;;
+    esac
+    return 1
+}
+
+# wait_for_graylog SERVICE - waits until Graylog is up, at most WAIT_ATTEMPTS x WAIT_INTERVAL
+# seconds in total (a deadline, however long single checks take); reports progress once a
+# minute; returns 1 on timeout
+wait_for_graylog () {
+    local max=$(( WAIT_ATTEMPTS * WAIT_INTERVAL )) start=${SECONDS} next_report=60
+
+    info "WAIT FOR ${1^^} TO COME UP (UP TO $(( max / 60 )) MINUTES)"
+    while (( SECONDS - start < max ))
+    do
+        graylog_alive "${1}" && return 0
+        sleep "${WAIT_INTERVAL}"
+        if (( SECONDS - start >= next_report ))
+        then
+            info "STILL WAITING FOR ${1^^} ($(( (SECONDS - start) / 60 )) MIN)"
+            next_report=$(( next_report + 60 ))
+        fi
+    done
     return 1
 }
 readonly WAIT_ATTEMPTS=60 WAIT_INTERVAL=10   # 10 minutes per node
 
 main () {
-    local consent node attempt
+    local consent node
     local -a graylog_nodes
 
     log info "STARTED BY ${RUN_BY}${*:+ (ARGUMENTS: $*)}"
@@ -98,12 +141,8 @@ main () {
     do
         info "UPDATE CONTAINER ${node^^}"
         compose up -d --no-deps "${node}" >/dev/null 2>&1 || die "COULD NOT UPDATE ${node^^}"
-        for (( attempt = 1; attempt <= WAIT_ATTEMPTS; attempt++ ))
-        do
-            graylog_alive "${node}" && break
-            sleep "${WAIT_INTERVAL}"
-        done
-        (( attempt <= WAIT_ATTEMPTS )) || die "${node^^} DID NOT COME BACK WITHIN $(( WAIT_ATTEMPTS * WAIT_INTERVAL / 60 )) MINUTES, STOPPING THE UPDATE"
+        wait_for_graylog "${node}" \
+            || die "${node^^} DID NOT COME BACK WITHIN $(( WAIT_ATTEMPTS * WAIT_INTERVAL / 60 )) MINUTES, STOPPING THE UPDATE"
     done
 
     info "GRAYLOG CONTAINERS SUCCESSFULLY UPDATED BY ${RUN_BY^^}"

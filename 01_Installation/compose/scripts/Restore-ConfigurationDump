@@ -105,7 +105,7 @@ main () {
     compose stop "${graylog_nodes[@]}" >/dev/null 2>&1 || die "COULD NOT STOP GRAYLOG"
     # --drop replaces each collection; only the graylog database is restored
     if ! compose exec -T mongodb1 mongorestore --host=localhost --port=27017 --quiet --drop \
-        --nsInclude='graylog.*' --dir "/backup/${dump_dir#"${BACKUP_PATH}"/}"
+        --nsInclude='graylog.*' --dir "/backup/${dump_dir#"${BACKUP_PATH}"/}" </dev/null
     then
         compose start "${graylog_nodes[@]}" >/dev/null 2>&1
         die "MONGORESTORE FAILED, GRAYLOG WAS STARTED AGAIN - THE CONFIGURATION MAY BE INCOMPLETE"

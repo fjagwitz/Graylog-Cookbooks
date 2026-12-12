@@ -110,7 +110,7 @@ main () {
     info "STACK BACKUP ${STACK_BACKUP}.tar.gz CREATED (${stack_files[*]})"
 
     # mongodump writes to /backup inside the container (= BACKUP_PATH); -T: also works without a terminal (cron)
-    compose exec -T mongodb1 mongodump --host=localhost --port=27017 --quiet --out "/backup/${MONGO_BACKUP}" \
+    compose exec -T mongodb1 mongodump --host=localhost --port=27017 --quiet --out "/backup/${MONGO_BACKUP}" </dev/null \
         || { sudo rm -rf -- "${BACKUP_PATH:?}/${MONGO_BACKUP}"; die "MONGODB DUMP FAILED"; }
     sudo tar -czf "${BACKUP_PATH}/${MONGO_BACKUP}.tar.gz" -C "${BACKUP_PATH}" "${MONGO_BACKUP}" \
         || die "COULD NOT ARCHIVE THE MONGODB DUMP"
