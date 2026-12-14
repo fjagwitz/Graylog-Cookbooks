@@ -83,7 +83,8 @@
 #   converted to ISO format. A column without a name in the header becomes
 #   column_<n> (with a warning).
 #   IpAddress, HostName and MacAddress may hold several values (separated by
-#   , ; | or space), MemberOf several groups (separated by , ; or |).
+#   , ; | or space); MemberOf and custom fields too (separated by , ; or |,
+#   spaces belong to the value; a decimal number such as 12,50 stays one value).
 #
 #   Only fields with a column in the file are set, changed or emptied. Fields
 #   without a column - and custom fields of other columns/files - keep their
@@ -1286,11 +1287,21 @@ for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
   IFS='|;,' read -r -a member_of <<<"$(col MemberOf)"
   groups=(); for v in ${member_of[@]+"${member_of[@]}"}; do v=$(trim "$v"); [[ -n $v ]] && groups+=("$v"); done
 
-  # Custom fields: every column without a fixed place, as name/value pairs
+  # Custom fields: every column without a fixed place, as name/value pairs. A cell with
+  # several values ("Domain Controller, DNS Server") gives several values; separators are
+  # , ; and | (not spaces - they belong to the value). A decimal number such as 12,50 stays
+  # one value. The values of one field are passed joined by US (\x1f).
   cf_args=()
   for j in "${!CF_IDX[@]}"; do
     v=$(trim "${FIELDS[${CF_IDX[$j]}]:-}")
     [[ ${CF_NAME[$j]} == last_scan ]] && v=$(to_iso_date "$v")
+    if [[ -n $v && ! $v =~ ^[+-]?[0-9]+,[0-9]+$ ]]; then
+      IFS=',;|' read -r -a parts <<<"$v"
+      v=""
+      for part in ${parts[@]+"${parts[@]}"}; do
+        part=$(trim "$part"); [[ -n $part ]] && v+="${v:+$'\x1f'}${part}"
+      done
+    fi
     cf_args+=("${CF_NAME[$j]}" "$v")
   done
 
@@ -1371,7 +1382,7 @@ for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
     | if $withcf then .details.custom_fields = (
           $ARGS.positional as $a
           | [ range(0; $a | length; 2) | select($a[. + 1] != "")
-              | { ($a[.]): {type: "STRING", values: [$a[. + 1]]} } ]
+              | { ($a[.]): {type: "STRING", values: ($a[. + 1] | split("\u001f") | unique)} } ]
           | add // {}
       ) else . end
     | if $managed.geo and ([$lat, $city, $ciso, $cname, $reg, $tz] | any(. != "")) then .details.geo_info = {
