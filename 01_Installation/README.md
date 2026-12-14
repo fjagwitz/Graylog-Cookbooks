@@ -35,6 +35,49 @@ The system is accessible via
 - Graylog Open: This system can be tested without a license but limited functionality (Graylog Open Features). Be aware of the legal constraints when it comes to processing PII data such as authentication logs and others, as Graylog Open does not provide an Audit Trail for administrator activities. 
 - Graylog Enterprise and Graylog Security: You need a trial license (xGB/day, up to 14 days). Please get in touch with your local [Graylog Partner](https://cybercompare.com/de/providers/graylog-germany-gmbh/#provider-contact) to align on the Evaluation Process and keep your Cluster-ID (displayed after Installation has finished) at hand.  
 
+## Windows Packages
+
+The installer prepares two ready-to-use packages in `\\<fqdn>\Graylog Useful Sources`. Run the scripts as Administrator (right-click > _Run as administrator_); both accept `/quiet` for unattended use.
+
+| Folder | Contents | Result |
+|---|---|---|
+| **Graylog_Sidecar** | Sidecar MSI, `sidecar.yml` (server URL, API token, evaluation tags), Filebeat/Winlogbeat standalone, NXLog CE MSI | `_install.cmd` installs NXLog CE and the Sidecar and starts the Sidecar; it picks up the Windows configurations of the content packs. `_uninstall.cmd` removes both. |
+| **Graylog_Collector** | Collector MSI (SHA-256 verified), `collector-enrollment.conf` (endpoint and enrollment token) | `_install.cmd` installs the Collector unattended and enrolls it in the fleet **Evaluation: Windows Hosts** (Windows Event Log). `_uninstall.cmd` removes it including its enrollment state. |
+
+Both packages use TLS without certificate verification, because the evaluation certificate is self-signed. Once a trusted certificate is in place, set `tls_skip_verify: false` in `sidecar.yml` and empty `ENROLLINSECURETLS` in `collector-enrollment.conf`. The Collector enrollment token is valid for 30 days; create a new one under _System > Collectors_ if needed. Both files contain secrets: keep the share restricted.
+
+The Graylog host itself runs both agents as well: the Sidecar (tag `sidecar-self-monitoring`) and the Collector (fleet **Evaluation: Graylog Host**, systemd journal).
+
+**Collector data (port 14401) does not go through nginx.** Graylog takes the `source` of collector messages from the TCP connection, and this input supports neither the PROXY protocol nor forwarded-for headers. Behind nginx every message would show the nginx container as source, so the port is published directly on `graylog1`. Trade-off: collector data is not load-balanced and goes to `graylog1` only; if `graylog1` is down, collectors keep retrying and buffer up to 64 MiB on disk each; anything beyond that is dropped. Enrollment and control traffic (`/v1/opamp`) still goes through nginx on port 443.
+
+## Helper Scripts
+
+The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
+
+- **Add-InputPort** / **Remove-InputPort** `"515 516"`: publish or remove additional input ports (TCP and UDP) through nginx; the new configuration is tested before it is activated.
+- **Create-ConfigurationDump**: backs up the stack files and the MongoDB configuration to `/opt/graylog/backup` (runs daily, keeps 14 backups).
+- **Restore-ConfigurationDump** `[archive]`: restores the latest (or the given) configuration backup.
+- **Clear-GraylogDatabase**: deletes all log messages, keeps the configuration.
+- **Update-GraylogContainers**: updates the Graylog containers node by node.
+- **Reset-GraylogInstallation**: removes the complete installation and reboots.
+- **Import-Assets**: imports machine assets from CSV files in `/opt/graylog/assetdata` (SMB share for asset data) into Graylog Security. Runs as root only (`sudo Import-Assets --dry-run` to test).
+
+## Troubleshooting
+
+Every function of the installer and of the helper scripts logs its result to syslog. Each line names the function chain it comes from and, for the installer, the installation step, e.g.
+
+    [ERR] [install_graylog_sidecar>tag_sidecar_configurations>gl_api @ INSTALL GRAYLOG SIDECAR ON HOST] API GET http://localhost/api/sidecar/configurations - HTTP 500
+
+| What | Command |
+|---|---|
+| Installer (base installation and hourly post-installation) | `journalctl -t GRAYLOG-INSTALLER` |
+| Failures only | `journalctl -t GRAYLOG-INSTALLER -p err` |
+| Step overview (start, result, duration) | `journalctl -t GRAYLOG-INSTALLER \| grep STEP` |
+| Where a run stopped | `journalctl -t GRAYLOG-INSTALLER \| grep -E "RUN (FINISHED\|ABORTED)"` |
+| Helper scripts | `journalctl -t GRAYLOG-HELPER` (add `-p err` for failures) |
+
+The installer also writes the same lines, plus the output of `apt-get` and `docker compose`, to `~/graylog-installer.log` (`/root/graylog-installer.log` for the hourly post-installation). Passwords and tokens are never logged.
+
 ## Folder Structure
 
 The installation script will create a few folders and populate these with helpful content to understand the Graylog capabilities:
@@ -127,46 +170,3 @@ The installation script will create a few folders and populate these with helpfu
 - [**/prometheus**](https://github.com/fjagwitz/Graylog-Cookbooks/tree/Graylog-7.2/01_Installation/compose/prometheus): this folder contains configuration data to get metrics from Graylog to Grafana.
 - **/samba**: this folder contains the configuration data for Samba, giving access to Graylog via SMB/CIFS
 - [**/sources**](https://github.com/fjagwitz/Graylog-Cookbooks/tree/Graylog-7.2/01_Installation/compose/sources): this folder contains sources that help you getting started with Graylog. It is shared via Samba as **Graylog Useful Sources** (credentials are the same as for the WebUI).
-
-## Windows Packages
-
-The installer prepares two ready-to-use packages in `\\<fqdn>\Graylog Useful Sources`. Run the scripts as Administrator (right-click > _Run as administrator_); both accept `/quiet` for unattended use.
-
-| Folder | Contents | Result |
-|---|---|---|
-| **Graylog_Sidecar** | Sidecar MSI, `sidecar.yml` (server URL, API token, evaluation tags), Filebeat/Winlogbeat standalone, NXLog CE MSI | `_install.cmd` installs NXLog CE and the Sidecar and starts the Sidecar; it picks up the Windows configurations of the content packs. `_uninstall.cmd` removes both. |
-| **Graylog_Collector** | Collector MSI (SHA-256 verified), `collector-enrollment.conf` (endpoint and enrollment token) | `_install.cmd` installs the Collector unattended and enrolls it in the fleet **Evaluation: Windows Hosts** (Windows Event Log). `_uninstall.cmd` removes it including its enrollment state. |
-
-Both packages use TLS without certificate verification, because the evaluation certificate is self-signed. Once a trusted certificate is in place, set `tls_skip_verify: false` in `sidecar.yml` and empty `ENROLLINSECURETLS` in `collector-enrollment.conf`. The Collector enrollment token is valid for 30 days; create a new one under _System > Collectors_ if needed. Both files contain secrets: keep the share restricted.
-
-The Graylog host itself runs both agents as well: the Sidecar (tag `sidecar-self-monitoring`) and the Collector (fleet **Evaluation: Graylog Host**, systemd journal).
-
-**Collector data (port 14401) does not go through nginx.** Graylog takes the `source` of collector messages from the TCP connection, and this input supports neither the PROXY protocol nor forwarded-for headers. Behind nginx every message would show the nginx container as source, so the port is published directly on `graylog1`. Trade-off: collector data is not load-balanced and goes to `graylog1` only; if `graylog1` is down, collectors keep retrying and buffer up to 64 MiB on disk each; anything beyond that is dropped. Enrollment and control traffic (`/v1/opamp`) still goes through nginx on port 443.
-
-## Helper Scripts
-
-The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
-
-- **Add-InputPort** / **Remove-InputPort** `"515 516"`: publish or remove additional input ports (TCP and UDP) through nginx; the new configuration is tested before it is activated.
-- **Create-ConfigurationDump**: backs up the stack files and the MongoDB configuration to `/opt/graylog/backup` (runs daily, keeps 14 backups).
-- **Restore-ConfigurationDump** `[archive]`: restores the latest (or the given) configuration backup.
-- **Clear-GraylogDatabase**: deletes all log messages, keeps the configuration.
-- **Update-GraylogContainers**: updates the Graylog containers node by node.
-- **Reset-GraylogInstallation**: removes the complete installation and reboots.
-- **Import-Assets**: imports machine assets from CSV files in `/opt/graylog/assetdata` (SMB share for asset data) into Graylog Security. Runs as root only (`sudo Import-Assets --dry-run` to test).
-
-## Troubleshooting
-
-Every function of the installer and of the helper scripts logs its result to syslog. Each line names the function chain it comes from and, for the installer, the installation step, e.g.
-
-    [ERR] [install_graylog_sidecar>tag_sidecar_configurations>gl_api @ INSTALL GRAYLOG SIDECAR ON HOST] API GET http://localhost/api/sidecar/configurations - HTTP 500
-
-| What | Command |
-|---|---|
-| Installer (base installation and hourly post-installation) | `journalctl -t GRAYLOG-INSTALLER` |
-| Failures only | `journalctl -t GRAYLOG-INSTALLER -p err` |
-| Step overview (start, result, duration) | `journalctl -t GRAYLOG-INSTALLER \| grep STEP` |
-| Where a run stopped | `journalctl -t GRAYLOG-INSTALLER \| grep -E "RUN (FINISHED\|ABORTED)"` |
-| Helper scripts | `journalctl -t GRAYLOG-HELPER` (add `-p err` for failures) |
-
-The installer also writes the same lines, plus the output of `apt-get` and `docker compose`, to `~/graylog-installer.log` (`/root/graylog-installer.log` for the hourly post-installation). Passwords and tokens are never logged.
