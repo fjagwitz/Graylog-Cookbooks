@@ -155,32 +155,6 @@ The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
 - **Reset-GraylogInstallation**: removes the complete installation and reboots.
 - **Import-Assets**: imports machine assets from CSV files in `/opt/graylog/assetdata` (SMB share for asset data) into Graylog Security. Runs as root only (`sudo Import-Assets --dry-run` to test).
 
-## Asset Import
-
-The installer prepares **Import-Assets** completely:
-
-- a role **Evaluation Asset Importer** with `asset:create`, `asset:edit`, `asset:delete`, plus `asset:read` and `graylog_security:read`, which every asset access needs (the script also reads assets to find the ones to update), and `system:read` for the script's connection check (`GET /api/system`, basic cluster information only)
-- a Graylog service account **graylog-asset-import** with only this role; it is used solely through an API token (valid 730 days)
-- `CFG_GRAYLOG_URL` (`http://localhost`: the script runs on the Graylog host and uses the local nginx) and `CFG_GRAYLOG_TOKEN` (the service account's token) written into the script, which is `root:root 0700` because it contains the token
-
-Once the **Security license** is active, the post-installation runs the script once as a test and then schedules it every 15 minutes (`/etc/cron.d/graylog-import-assets`). Before that the asset API does not exist. Logs: `journalctl -t GRAYLOG-HELPER`, like all helper scripts.
-
-### CSV files
-
-Put the CSV files into the share **Graylog Asset Data** (`/opt/graylog/assetdata`); every `*.csv` file there is imported. **example_assets_import.txt** shows the format: copy it to a `.csv` file to import its example assets. The files can be edited by hand in Excel, Notepad or any other editor:
-
-- The first line is the header; every other non-blank line is one asset. Comment lines are not supported.
-- Any columns are accepted. The only rule: every asset needs an **AssetName** and an **IpAddress** or a **HostName** (or both); rows without them are skipped with a warning.
-- Columns with a fixed place in the asset: `AssetName`, `IpAddress`, `HostName`, `MacAddress`, `Priority`, `Category`, `Owner`, `Description`, `MemberOf`, `DN`, `CountryCode`, `Country`, `City`, `Latitude`, `Longitude`, `Region`, `TimeZone` and `AssetId` (common other names such as `IP`, `FQDN`, `MAC` or `Groups` work too). **Every other column becomes a custom field**, named after the column (`Cost Center` → `cost_center`).
-- Only fields that have a column in the file are set, changed or emptied. Everything else keeps its value in Graylog, so a file with only a few columns never wipes data that came from another file or was entered in Graylog.
-- Delimiter (`;` `,` TAB `|`), encoding (UTF-8 with or without BOM, UTF-16, Windows-1252) and line endings are detected automatically. Quoting may be mixed; a value that contains the delimiter must be quoted.
-- Several categories go into one `Category` cell, separated by `,` or `|`. Categories that don't exist yet in Graylog (Security > Assets > Config) are created automatically.
-- Rows that contain only delimiters (Excel's empty rows) are ignored. A cell with a line break (Alt+Enter in Excel) is not supported: that row is skipped with a warning.
-- Excel turns long numbers into `2,42208E+10` when saving; the script warns about such values. Format columns such as `InventoryNumber` or `SerialNumber` as **Text** in Excel.
-- A file that was changed less than a minute ago is imported in the next run.
-
-After an asset is created, the script writes its ID into the column **AssetId** (added if missing); rows with an AssetId are updated instead of created again. Only the AssetId values change: every other line and field keeps its exact text. The script checks the new content against the original before writing, keeps a backup (`<file>.bak.<timestamp>`, the newest 3 are kept) and restores it automatically if writing fails.
-
 ## Troubleshooting
 
 Every function of the installer and of the helper scripts logs its result to syslog. Each line names the function chain it comes from and, for the installer, the installation step, e.g.
@@ -196,4 +170,3 @@ Every function of the installer and of the helper scripts logs its result to sys
 | Helper scripts | `journalctl -t GRAYLOG-HELPER` (add `-p err` for failures) |
 
 The installer also writes the same lines, plus the output of `apt-get` and `docker compose`, to `~/graylog-installer.log` (`/root/graylog-installer.log` for the hourly post-installation). Passwords and tokens are never logged.
-
