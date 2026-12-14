@@ -3,12 +3,13 @@
 # Import-Assets   (installed as /opt/graylog/scripts/Import-Assets)
 #
 # Imports machine assets from CSV files into Graylog Security via the REST
-# API and keeps them in sync. Designed to run unattended as root every
-# 15 minutes (systemd timer or cron) over all CSV files in ASSET_DIR
-# (default /opt/graylog/assetdata).
+# API and keeps them in sync. Runs unattended as root every 15 minutes
+# (cron job /etc/cron.d/graylog-import-assets, set up by the Graylog
+# installer) over all CSV files in ASSET_DIR (default /opt/graylog/assetdata).
 #
 #   Create : POST <API>/assets          Read  : GET <API>/assets/{id}
-#   Update : PUT  <API>/assets/{id}     <API> = /api/plugins/org.graylog.plugins.securityapp.asset
+#   Update : PUT  <API>/assets/{id}     Categories: GET/POST <API>/assets/categories
+#   <API> = /api/plugins/org.graylog.plugins.securityapp.asset
 #
 # SECURITY
 #   This file contains the Graylog API token. It must be owned by root and
@@ -27,15 +28,20 @@
 #   Import-Assets [options] file.csv   a single file
 #
 #   Folder mode skips files modified less than MIN_FILE_AGE seconds ago
-#   (upload in progress) and hidden files/folders. Only one run at a time:
-#   if a run is still active, the next one exits immediately (logged).
+#   (upload in progress), hidden files/folders and Office lock files (~$*).
+#   Only one run at a time: if a run is still active, the next one exits
+#   immediately (logged).
 #
 # ASSET ID WRITE-BACK
 #   After an asset is created, its Graylog ID is written into the column
-#   "AssetId" of the source CSV (appended if missing). Rows with an AssetId
+#   "AssetId" of the source CSV (added if missing, in an empty trailing
+#   column if the header has one). Rows with an AssetId
 #   are updated instead of created again - only if something changed; every
-#   changed field is logged. A backup (<file>.bak.<timestamp>) is made before
-#   the CSV is changed. Encoding, delimiter and line endings are preserved.
+#   changed field is logged. Only the AssetId field of the new rows (and the
+#   header, if the column is added) changes; every other line and field keeps
+#   its exact text. The result is checked before it is written, a backup
+#   (<file>.bak.<timestamp>) is made, and if writing fails the original is
+#   restored. Encoding, delimiter and line endings are preserved.
 #   Only the newest KEEP_BACKUPS (default 3) backups per CSV are kept; older
 #   ones are deleted after each run on that file (event=backup_removed).
 #     - AssetId set, but asset deleted in Graylog   -> created again, new ID
@@ -49,8 +55,8 @@
 #   -l, --limit N          Process only the first N rows per file
 #   -d, --dir DIR          Folder to process (default: ASSET_DIR below)
 #   -k, --insecure         Skip TLS certificate verification (self-signed certs)
-#   -m, --minimal          Only send core fields (name, priority, category,
-#                          owner, IP, hostname) - no custom fields, no geo info
+#   -m, --minimal          No custom fields and no geo info (existing ones in
+#                          Graylog are kept)
 #       --no-custom-fields Do not send custom_fields
 #       --no-geo           Do not send geo_info
 #       --create-only      Never update; rows with an AssetId are skipped
@@ -62,12 +68,26 @@
 #   -h, --help             Show this help
 #
 # CSV columns (header names are matched case/space-insensitively):
-#   required: AssetName, IpAddress
-#   optional: HostName, Priority, Category, Owner, InventoryNumber,
-#             SerialNumber, OperatingSystem, Status, OrganizationalUnit,
-#             CostCenter, Site, LastScan, MachineType, ComputerRole,
-#             CountryCode, Country, City, Latitude, Longitude, Region,
-#             TimeZone, AssetId (managed by this script)
+#   Any columns are accepted. The only rule: every row needs an AssetName and
+#   an IpAddress or a HostName (or both); the header needs AssetName and at
+#   least one of IpAddress / HostName. Rows without them are skipped.
+#
+#   Columns with a fixed place in the asset (other accepted names in brackets):
+#     AssetName, IpAddress (IP, IPs), HostName (Host, FQDN, DNSName),
+#     MacAddress (MAC), Priority, Category, Owner, Description,
+#     MemberOf (Groups), DN (DistinguishedName), CountryCode, Country, City,
+#     Latitude, Longitude, Region, TimeZone, AssetId (managed by this script)
+#   Every other column becomes a custom field (type STRING). Its key is the
+#   column name in lower case with "_": "CostCenter" / "Cost Center" ->
+#   cost_center, "Größe" -> groesse. LastScan dates (dd.mm.yyyy hh:mm:ss) are
+#   converted to ISO format. A column without a name in the header becomes
+#   column_<n> (with a warning).
+#   IpAddress, HostName and MacAddress may hold several values (separated by
+#   , ; | or space), MemberOf several groups (separated by , ; or |).
+#
+#   Only fields with a column in the file are set, changed or emptied. Fields
+#   without a column - and custom fields of other columns/files - keep their
+#   values in Graylog, so a file with only a few columns never wipes data.
 #   Delimiter (; , TAB |) and encoding (UTF-8, UTF-16, Windows-1252) are
 #   detected automatically.
 #
@@ -79,11 +99,26 @@
 #
 # Category:
 #   From the CSV column "Category"; several values separated by "|" or ",".
-#   Categories must exist under Security > Assets > Config.
+#   Categories that do not exist yet in Graylog (Security > Assets > Config)
+#   are created before the rows of the file are imported (event=category).
+#
+# Hand-edited CSV files (Excel, Notepad, any editor):
+#   - The first line is the header; every other non-blank line is one asset.
+#     No comment lines.
+#   - Quoting may be mixed: "a";b;"c" works. A value that contains the
+#     delimiter must be quoted.
+#   - Rows with nothing but delimiters (;;;; - Excel's empty rows) are ignored.
+#   - A cell with a line break (Alt+Enter in Excel) is not supported: that row
+#     is skipped with a warning, all other rows are imported.
+#   - Long numbers that Excel saved as 2,42208E+10 are reported (format such
+#     columns as Text in Excel). Latitude/Longitude may use a decimal comma.
+#   - Line endings (Windows, Unix, old Mac) are detected and kept.
 #
 # Logging (syslog via logger, tag GRAYLOG-HELPER, key=value):
 #   event=batch_start / batch_summary   one per run over ASSET_DIR
 #   event=start / summary               one per CSV file
+#   event=category action=created|create_failed
+#   event=csv_writeback status=ok|failed
 #   event=asset action=created|updated|unchanged|linked|skipped|...
 #   event=field_change field=... old_value=... new_value=...
 #   All messages of a run share batch_id; each file has its own run_id.
@@ -253,22 +288,6 @@ parse_csv_line() {
     fi
   done
   FIELDS+=("$field")
-}
-
-# Join FIELDS[] back into one line, in the quoting style of the source file:
-#  QUOTE_ALL=true  -> non-empty fields quoted, empty fields left bare ("a",,"b")
-#  QUOTE_ALL=false -> quote only when needed
-serialize_fields() {
-  local out="" f i
-  for i in "${!FIELDS[@]}"; do
-    f=${FIELDS[$i]}
-    if [[ -n $f ]] && { $QUOTE_ALL || [[ $f == *"$DELIM"* || $f == *'"'* ]]; }; then
-      f="\"${f//\"/\"\"}\""
-    fi
-    (( i > 0 )) && out+=$DELIM
-    out+=$f
-  done
-  printf '%s' "$out"
 }
 
 # Normalize a column name: lowercase, letters/digits only
@@ -451,7 +470,9 @@ if [[ -z $CSV_FILE ]]; then
 
   depth=(); [[ $RECURSIVE == true ]] || depth=(-maxdepth 1)
   mapfile -d '' files < <(find "$real_dir" -mindepth 1 "${depth[@]}" \
-                            -name '.*' -prune -o -type f -iname '*.csv' -print0 | sort -z)
+                            \( -name '.*' -o -name '~$*' \) -prune -o -type f -iname '*.csv' -print0 | sort -z)
+  # (".*" = hidden files/folders, editor swap files; "~$*" = lock files Excel/Office create
+  #  next to a file while it is open)
 
   f_ok=0; f_failed=0; f_skipped=0; batch_rc=0
   trap 'INTERRUPTED=true; say ""; warn "Interrupted."; slog err "event=batch_summary status=interrupted files=${#files[@]} ok=${f_ok} failed=${f_failed} skipped=${f_skipped} duration_s=$(( $(date +%s) - START_TS ))"; exit 130' INT TERM
@@ -468,8 +489,12 @@ if [[ -z $CSV_FILE ]]; then
       warn "Skipped $f: file is world-writable. Fix: chmod o-w '$f'"
       ((f_skipped++)); continue
     fi
-    # Skip files that are still being written/uploaded
-    age=$(( now - $(stat -c %Y "$f") ))
+    # Skip files that are still being written/uploaded. Windows keeps the original
+    # modification time when copying a file to the share, so the change time (set by the
+    # server on every write) counts too.
+    read -r f_mtime f_ctime < <(stat -c '%Y %Z' "$f")
+    (( f_ctime > f_mtime )) && f_mtime=$f_ctime
+    age=$(( now - f_mtime ))
     if (( age < MIN_FILE_AGE )); then
       log "Skipped $f: modified ${age}s ago (< ${MIN_FILE_AGE}s) - will be processed next run."
       ((f_skipped++)); continue
@@ -604,17 +629,15 @@ extract_id() {
 # -----------------------------------------------------------------------------
 # Change detection
 #   diff_asset CURRENT_JSON DESIRED_JSON -> JSON array of
-#   {field, old, new} for every field managed by this script that differs.
-#   Lists (IPs, hostnames, categories, custom field values) are compared as
-#   sets; empty string, empty list and missing are treated as equal.
+#   {field, old, new} for every field the file has a column for (MANAGED_JSON)
+#   that differs. Lists (IPs, hostnames, MACs, categories, custom field values)
+#   are compared as sets; empty string, empty list and missing are equal.
 # -----------------------------------------------------------------------------
-CF_KEYS='["inventory_number","serial_number","operating_system","status","organizational_unit","cost_center","site","last_scan","machine_type","computer_role"]'
 GEO_KEYS='["city_name","country_iso_code","country_name","region","time_zone","latitude","longitude"]'
 
 diff_asset() {
   jq -cn --argjson cur "$1" --argjson want "$2" \
-         --argjson withcf "$WITH_CUSTOM_FIELDS" --argjson withgeo "$WITH_GEO" \
-         --argjson cfkeys "$CF_KEYS" --argjson geokeys "$GEO_KEYS" '
+         --argjson m "$MANAGED_JSON" --argjson geokeys "$GEO_KEYS" '
     def norm:
       if   . == null then null
       elif type == "array"  then (map(select(. != null) | tostring) | map(select(. != "")) | unique
@@ -626,13 +649,17 @@ diff_asset() {
 
     ($cur | if has("details") then . elif (.asset? | type) == "object" then .asset else . end) as $c
     | [ ["name",          ["name"]],
-        ["priority",      ["priority"]],
-        ["category",      ["category"]],
-        ["owner",         ["details","owner"]],
-        ["ip_addresses",  ["details","ip_addresses"]],
-        ["hostnames",     ["details","hostnames"]] ]
-      + (if $withcf  then [ $cfkeys[]  | ["custom_fields." + ., ["details","custom_fields", ., "values"]] ] else [] end)
-      + (if $withgeo then [ $geokeys[] | ["geo_info."      + ., ["details","geo_info", .]] ]                else [] end)
+        ["priority",      ["priority"]] ]
+      + (if $m.category then [["category",      ["category"]]]                  else [] end)
+      + (if $m.owner    then [["owner",         ["details","owner"]]]           else [] end)
+      + (if $m.ip       then [["ip_addresses",  ["details","ip_addresses"]]]    else [] end)
+      + (if $m.host     then [["hostnames",     ["details","hostnames"]]]       else [] end)
+      + (if $m.mac      then [["mac_addresses", ["details","mac_addresses"]]]   else [] end)
+      + (if $m.description then [["description", ["details","description"]]]   else [] end)
+      + (if $m.member_of   then [["member_of",   ["details","member_of"]]]     else [] end)
+      + (if $m.dn          then [["dn",          ["dn"]]]                      else [] end)
+      + (if $m.cf  then [ $m.cfkeys[] | ["custom_fields." + ., ["details","custom_fields", ., "values"]] ] else [] end)
+      + (if $m.geo then [ $geokeys[]  | ["geo_info."      + ., ["details","geo_info", .]] ]                else [] end)
     | map( . as [$label, $path]
            | { field: $label,
                o: ($c    | getpath($path)? // null | norm),
@@ -669,10 +696,25 @@ update_asset() {
       report info "$action" "$name" "$id" "$line_no" "$name $label"
       UPD_RESULT=unchanged; return
     fi
-    # Keep MAC addresses Graylog knows about (this script does not manage them)
-    payload=$(jq -c --argjson cur "$current" '
+    # The update replaces the whole asset: fields the file has no column for keep their
+    # current values, and so do custom fields that are not columns of this file.
+    payload=$(jq -c --argjson cur "$current" --argjson m "$MANAGED_JSON" '
       ($cur | if has("details") then . elif (.asset? | type) == "object" then .asset else . end) as $c
-      | .details.mac_addresses = ($c.details.mac_addresses // [])' <<<"$payload")
+      | if $m.category then . else .category = ($c.category // []) end
+      | if $m.owner then . else .details.owner = ($c.details.owner // "") end
+      | if $m.ip    then . else .details.ip_addresses  = ($c.details.ip_addresses  // []) end
+      | if $m.host  then . else .details.hostnames     = ($c.details.hostnames     // []) end
+      | if $m.mac   then . else .details.mac_addresses = ($c.details.mac_addresses // []) end
+      | if $m.description or $c.details.description == null then . else .details.description = $c.details.description end
+      | if $m.member_of   or $c.details.member_of   == null then . else .details.member_of   = $c.details.member_of end
+      | if $m.dn          or $c.dn                  == null then . else .dn = $c.dn end
+      | .details.custom_fields = (
+          ($c.details.custom_fields // {}
+           | with_entries(select(.key as $k | ($m.cf and ($m.cfkeys | index([$k]) != null)) | not)))
+          + (.details.custom_fields // {}) )
+      | if $m.geo then .
+        elif $c.details.geo_info != null then .details.geo_info = $c.details.geo_info
+        else del(.details.geo_info) end' <<<"$payload")
   fi
 
   body=$(jq -c --arg id "$id" '{id:$id} + .' <<<"$payload")
@@ -754,13 +796,18 @@ else
   dbg "Input encoding: Windows-1252/Latin-1 - converting to UTF-8"
   iconv -f WINDOWS-1252 -t UTF-8 "$CSV_FILE" > "$WORK_FILE" || die "Encoding conversion failed."
 fi
-SRC_CRLF=false; grep -q $'\r' "$WORK_FILE" && SRC_CRLF=true
+# Line endings as found: CRLF (Windows), LF (Unix) or CR only (old Mac / Excel "CSV (Macintosh)")
+SRC_EOL=$'\n'
+if grep -q $'\r' "$WORK_FILE"; then
+  if (( $(wc -l < "$WORK_FILE") > 0 )); then SRC_EOL=$'\r\n'
+  else SRC_EOL=$'\r'; tr '\r' '\n' < "$WORK_FILE" > "${WORK_FILE}.lf" && mv -f "${WORK_FILE}.lf" "$WORK_FILE"; fi
+fi
+SRC_FINAL_EOL=true; [[ -s $WORK_FILE && $(tail -c 1 "$WORK_FILE" | od -An -tx1 | tr -d ' ') != 0a ]] && SRC_FINAL_EOL=false
 sed -i '1s/^\xEF\xBB\xBF//; s/\r$//' "$WORK_FILE"
 
 mapfile -t CSV_LINES < "$WORK_FILE"
 (( ${#CSV_LINES[@]} > 0 )) || die "File is empty."
 header=${CSV_LINES[0]}
-readonly HEADER_LINE="$header"   # untouched copy, used for write-back
 
 # Delimiter: ; , TAB or | (whichever occurs most in the header)
 DELIM=";"; best=0
@@ -771,22 +818,65 @@ for d in ';' ',' $'\t' '|'; do
 done
 case $DELIM in $'\t') dname="TAB" ;; *) dname="'$DELIM'" ;; esac
 dbg "Detected delimiter: $dname"
-QUOTE_ALL=false; [[ $header == *'"'* ]] && QUOTE_ALL=true
 
 parse_csv_line "$header"
 HEADER_COUNT=${#FIELDS[@]}
-for i in "${!FIELDS[@]}"; do
-  key=$(norm_key "${FIELDS[$i]}")
+HEADER_FIELDS=("${FIELDS[@]}")
+
+# Other common names for the address columns
+declare -A ALIAS=(
+  [ip]=ipaddress [ips]=ipaddress [ipaddresses]=ipaddress [ipaddr]=ipaddress [ipv4]=ipaddress [ipv4address]=ipaddress
+  [host]=hostname [hostnames]=hostname [fqdn]=hostname [dnsname]=hostname
+  [mac]=macaddress [macs]=macaddress [macaddresses]=macaddress [macaddr]=macaddress
+  [groups]=memberof [memberships]=memberof [distinguishedname]=dn )
+col_key() { local k; k=$(norm_key "$1"); printf '%s' "${ALIAS[$k]:-$k}"; }
+
+for i in "${!HEADER_FIELDS[@]}"; do
+  key=$(col_key "${HEADER_FIELDS[$i]}")
   [[ -n $key && -z ${COL[$key]+x} ]] && COL[$key]=$i
 done
 
-for required in AssetName IpAddress; do
-  if [[ -z ${COL[$(norm_key "$required")]+x} ]]; then
-    err "Required column '$required' missing in header."
-    err "Columns found (${#FIELDS[@]}): $(printf '[%s] ' "${FIELDS[@]}")"
-    err "First bytes of file: $(head -c 48 "$CSV_FILE" | od -An -c | tr -s ' ' | head -2 | tr '\n' ' ')"
-    exit 1
+# The only requirement: AssetName and at least one of IpAddress / HostName
+if [[ -z ${COL[assetname]+x} || ( -z ${COL[ipaddress]+x} && -z ${COL[hostname]+x} ) ]]; then
+  [[ -z ${COL[assetname]+x} ]] && err "Required column 'AssetName' missing in header."
+  [[ -z ${COL[ipaddress]+x} && -z ${COL[hostname]+x} ]] && err "Header needs a column 'IpAddress' or 'HostName' (or both)."
+  err "Columns found (${#HEADER_FIELDS[@]}): $(printf '[%s] ' "${HEADER_FIELDS[@]}")"
+  err "First bytes of file: $(head -c 48 "$CSV_FILE" | od -An -c | tr -s ' ' | head -2 | tr '\n' ' ')"
+  exit 1
+fi
+
+# Columns with a fixed place in the asset; every other column becomes a custom field
+declare -A KNOWN=()
+for k in assetname ipaddress hostname macaddress priority category owner assetid description memberof dn \
+         countrycode country city latitude longitude region timezone; do KNOWN[$k]=1; done
+
+# Custom field key from a column name: "CostCenter" / "Cost Center" / "cost-center" -> cost_center,
+# "Größe" -> groesse
+cf_key() {
+  local k=$1
+  k=${k//ä/ae}; k=${k//ö/oe}; k=${k//ü/ue}; k=${k//Ä/Ae}; k=${k//Ö/Oe}; k=${k//Ü/Ue}; k=${k//ß/ss}
+  k=$(LC_ALL=C.UTF-8 iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null <<<"$k" || printf '%s' "$k")
+  k=$(sed -E 's/([a-z0-9])([A-Z])/\1_\2/g; s/([A-Z]+)([A-Z][a-z])/\1_\2/g' <<<"$k")
+  k=${k,,}; k=${k//[^a-z0-9]/_}
+  while [[ $k == *__* ]]; do k=${k//__/_}; done
+  k=${k#_}; k=${k%_}
+  printf '%s' "$k"
+}
+
+CF_IDX=(); CF_NAME=(); NAMELESS=()
+declare -A CF_USED=()
+for i in "${!HEADER_FIELDS[@]}"; do
+  h=$(trim "${HEADER_FIELDS[$i]}")
+  [[ -z $h ]] && { NAMELESS+=("$i"); continue; }            # handled after the AssetId column
+  key=$(col_key "$h")
+  if [[ -n ${KNOWN[$key]+x} ]]; then
+    (( COL[$key] == i )) || warn "Column $((i + 1)) '$h' repeats column $((COL[$key] + 1)) - ignored."
+    continue
   fi
+  cf=$(cf_key "$h"); [[ -n $cf ]] || cf="field_$((i + 1))"
+  base=$cf; n=2
+  while [[ -n ${CF_USED[$cf]+x} ]]; do cf="${base}_$((n++))"; done
+  CF_USED[$cf]=1; CF_IDX+=("$i"); CF_NAME+=("$cf")
 done
 
 # AssetId column: use the existing one or append a new one
@@ -795,75 +885,205 @@ if [[ -n ${COL[$ID_KEY]+x} ]]; then
   ID_IDX=${COL[$ID_KEY]}; ADD_ID_COL=false
 else
   ID_IDX=$HEADER_COUNT;   ADD_ID_COL=true
+  # Header ends with empty columns (Excel: ";;" after formatting cells next to the table)?
+  # Use the first of them, if no row has a value in it.
+  first_empty=$HEADER_COUNT
+  while (( first_empty > 0 )) && [[ -z $(trim "${FIELDS[first_empty-1]}") ]]; do ((first_empty--)); done
+  if (( first_empty < HEADER_COUNT )); then
+    for (( r=1; r<${#CSV_LINES[@]}; r++ )); do
+      parse_csv_line "${CSV_LINES[$r]}"
+      [[ -n $(trim "${FIELDS[first_empty]:-}") ]] && { first_empty=$HEADER_COUNT; break; }
+    done
+    (( first_empty < HEADER_COUNT )) && ID_IDX=$first_empty
+  fi
 fi
 
-col() { local idx=${COL[$(norm_key "$1")]:-}; [[ -n $idx ]] && trim "${FIELDS[$idx]:-}"; }
+
+# Columns without a name in the header (except the one used for AssetId): their values are
+# kept as custom fields column_<n>
+for i in ${NAMELESS[@]+"${NAMELESS[@]}"}; do
+  (( i == ID_IDX )) && continue
+  for (( r=1; r<${#CSV_LINES[@]}; r++ )); do
+    parse_csv_line "${CSV_LINES[$r]}"
+    if [[ -n $(trim "${FIELDS[$i]:-}") ]]; then
+      warn "Column $((i + 1)) has no name in the header - its values are stored as custom field column_$((i + 1)). Give it a name in the header line."
+      break
+    fi
+  done
+  cf="column_$((i + 1))"; [[ -n ${CF_USED[$cf]+x} ]] && cf="${cf}_x"
+  CF_USED[$cf]=1; CF_IDX+=("$i"); CF_NAME+=("$cf")
+done
+
+(( ${#CF_NAME[@]} )) && dbg "Custom fields from columns: ${CF_NAME[*]}"
+
+# A field is only managed (set, changed, emptied) if the file has a column for it. Fields
+# without a column keep what Graylog has, so a file with few columns never wipes data.
+has_col() { local k; for k; do [[ -n ${COL[$k]+x} ]] && return 0; done; return 1; }
+b() { "$@" && echo true || echo false; }
+m_category=false; { has_col category || [[ -n $ASSET_CATEGORIES ]]; } && m_category=true
+m_geo=false; $WITH_GEO && has_col countrycode country city latitude longitude region timezone && m_geo=true
+MANAGED_JSON=$(jq -cn \
+  --argjson owner "$(b has_col owner)" \
+  --argjson category "$m_category" \
+  --argjson ip "$(b has_col ipaddress)" --argjson host "$(b has_col hostname)" \
+  --argjson mac "$(b has_col macaddress)" \
+  --argjson description "$(b has_col description)" --argjson member_of "$(b has_col memberof)" \
+  --argjson dn "$(b has_col dn)" \
+  --argjson geo "$m_geo" \
+  --argjson cf "$WITH_CUSTOM_FIELDS" \
+  '{owner: $owner, category: $category, ip: $ip, host: $host, mac: $mac, geo: $geo, cf: $cf,
+    description: $description, member_of: $member_of, dn: $dn,
+    cfkeys: ($ARGS.positional)}' --args ${CF_NAME[@]+"${CF_NAME[@]}"})
+
+col() { local idx=${COL[$(col_key "$1")]:-}; [[ -n $idx ]] && trim "${FIELDS[$idx]:-}"; }
 
 # -----------------------------------------------------------------------------
 # Write Asset IDs back into the CSV (runs on exit, also after Ctrl-C)
 # -----------------------------------------------------------------------------
 WRITTEN=false
+
+# csv_value VALUE QUOTED(true|false) - quotes VALUE if QUOTED, or if it must be quoted
+csv_value() {
+  local f=$1 quoted=$2
+  if [[ -n $f ]] && { $quoted || [[ $f == *"$DELIM"* || $f == *'"'* ]]; }; then
+    f="\"${f//\"/\"\"}\""
+  fi
+  printf '%s' "$f"
+}
+
+# set_field_in_line LINE INDEX VALUE
+#   Prints LINE with field INDEX replaced by VALUE. Every other byte of the line stays as
+#   it is (quoting, spacing, empty fields). A row with fewer fields is padded with empty
+#   fields first. Quotes are respected like in parse_csv_line. The value is quoted if the
+#   line already contains quoted fields (the style of that line, not of the whole file).
+set_field_in_line() {
+  local line=$1 idx=$2 value start=0 i ch inq=false field=0 pad="" quoted=false
+  [[ $line == *'"'* ]] && quoted=true
+  value=$(csv_value "$3" "$quoted")
+  for (( i=0; i<${#line}; i++ )); do
+    ch=${line:i:1}
+    if $inq; then
+      if [[ $ch == '"' ]]; then
+        if [[ ${line:i+1:1} == '"' ]]; then ((i++)); else inq=false; fi
+      fi
+    elif [[ $ch == '"' ]]; then
+      inq=true
+    elif [[ $ch == "$DELIM" ]]; then
+      (( field == idx )) && break
+      ((field++)); start=$((i + 1))
+    fi
+  done
+  if (( field < idx )); then
+    while (( field < idx )); do pad+=$DELIM; ((field++)); done
+    printf '%s%s%s' "$line" "$pad" "$value"
+  else
+    printf '%s%s%s' "${line:0:start}" "$value" "${line:i}"
+  fi
+}
+
+# verify_writeback - compares the new content ($OUT_FILE) with the source, line by line:
+#   - blank lines: byte-identical
+#   - header and data rows: every field identical, except the AssetId field, which must
+#     hold the expected value (new ID, or the ID/empty value it had before)
+# Prints the first difference and returns 1 if anything else changed.
+verify_writeback() {
+  local i k n src out expected
+  local -a out_lines a b
+  if [[ $SRC_EOL == $'\r' ]]; then mapfile -t out_lines < <(tr '\r' '\n' < "$OUT_FILE")
+  else mapfile -t out_lines < <(sed 's/\r$//' "$OUT_FILE"); fi
+  if (( ${#out_lines[@]} != ${#CSV_LINES[@]} )); then
+    printf 'line count %s instead of %s' "${#out_lines[@]}" "${#CSV_LINES[@]}"; return 1
+  fi
+  for i in "${!CSV_LINES[@]}"; do
+    src=${CSV_LINES[$i]}; out=${out_lines[$i]}
+    if [[ -z ${src//[[:space:]]/} ]]; then
+      [[ $out == "$src" ]] || { printf 'line %s (blank) changed' "$((i + 1))"; return 1; }
+      continue
+    fi
+    parse_csv_line "$src"; a=("${FIELDS[@]}")
+    parse_csv_line "$out"; b=("${FIELDS[@]}")
+    if (( i == 0 )); then
+      expected=$ID_COLUMN_NAME; $ADD_ID_COL || expected=${a[$ID_IDX]:-}
+    elif [[ -n ${NEW_ID[$i]+x} ]]; then
+      expected=${NEW_ID[$i]}
+    else
+      expected=${a[$ID_IDX]:-}
+    fi
+    n=${#a[@]}; (( ${#b[@]} > n )) && n=${#b[@]}
+    for (( k=0; k<n; k++ )); do
+      if (( k == ID_IDX )); then
+        [[ ${b[$k]:-} == "$expected" ]] || { printf 'line %s: AssetId is "%s", expected "%s"' "$((i + 1))" "${b[$k]:-}" "$expected"; return 1; }
+      elif [[ ${b[$k]:-} != "${a[$k]:-}" ]]; then
+        printf 'line %s, field %s changed' "$((i + 1))" "$((k + 1))"; return 1
+      fi
+    done
+  done
+}
+
+# Write Asset IDs back into the CSV. Only the AssetId values change (and the header gains
+# an AssetId column if it had none); every other line and field keeps its original text.
+# Order: build -> verify -> backup -> write in place -> verify on disk (else restore backup)
 write_back() {
   $WRITEBACK && ! $WRITTEN || return 0
   WRITTEN=true
   (( ${#NEW_ID[@]} > 0 )) || return 0
 
-  local i line eol="" backup expected_cols out_lines=0
-  $SRC_CRLF && eol=$'\r'
-  expected_cols=$HEADER_COUNT; $ADD_ID_COL && ((expected_cols++))
+  local i line last backup changed=0 problem ids_list
+  ids_list=$(for k in $(printf '%s\n' "${!NEW_ID[@]}" | sort -n); do printf '%s:%s ' "$((k + 1))" "${NEW_ID[$k]}"; done)
+
+  last=$(( ${#CSV_LINES[@]} - 1 ))
   : > "$OUT_FILE"
   for i in "${!CSV_LINES[@]}"; do
     line=${CSV_LINES[$i]}
-    (( i == 0 )) && line=$HEADER_LINE
-    if [[ -n ${line//[[:space:]]/} ]]; then
-      parse_csv_line "$line"
-      if (( i == 0 )); then
-        $ADD_ID_COL && FIELDS[$ID_IDX]=$ID_COLUMN_NAME
-        # Safety check: the new header must be the old header (+ AssetId)
-        if (( ${#FIELDS[@]} != expected_cols )) \
-           || [[ -z ${COL[$(norm_key AssetName)]+x} ]] \
-           || [[ $(norm_key "${FIELDS[${COL[$(norm_key AssetName)]}]}") != "assetname" ]] \
-           || [[ ${FIELDS[$ID_IDX]} != "$ID_COLUMN_NAME" && $(norm_key "${FIELDS[$ID_IDX]}") != "$ID_KEY" ]]; then
-          $QUIET || err_console "Header check failed - CSV NOT updated. Asset IDs of this run: $(for k in "${!NEW_ID[@]}"; do printf 'line %s=%s ' "$((k+1))" "${NEW_ID[$k]}"; done)"
-          slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "header check failed, CSV not updated") ids_list=$(kv "$(for k in "${!NEW_ID[@]}"; do printf '%s:%s ' "$((k+1))" "${NEW_ID[$k]}"; done)")"
-          return 1
-        fi
-      else
-        while (( ${#FIELDS[@]} <= ID_IDX )); do FIELDS+=(""); done
-        [[ -n ${NEW_ID[$i]+x} ]] && FIELDS[$ID_IDX]=${NEW_ID[$i]}
-      fi
-      line=$(serialize_fields)
+    if (( i == 0 )); then
+      $ADD_ID_COL && line=$(set_field_in_line "$line" "$ID_IDX" "$ID_COLUMN_NAME")
+    elif [[ -n ${NEW_ID[$i]+x} ]]; then
+      line=$(set_field_in_line "$line" "$ID_IDX" "${NEW_ID[$i]}")
     fi
-    printf '%s%s\n' "$line" "$eol" >> "$OUT_FILE"
-    ((out_lines++))
+    [[ $line == "${CSV_LINES[$i]}" ]] || ((changed++))
+    printf '%s' "$line" >> "$OUT_FILE"
+    (( i < last )) || $SRC_FINAL_EOL && printf '%s' "$SRC_EOL" >> "$OUT_FILE"
   done
 
-  # Safety check: same number of lines as the source
-  if (( out_lines != ${#CSV_LINES[@]} )); then
-    $QUIET || err_console "Line count check failed ($out_lines vs ${#CSV_LINES[@]}) - CSV NOT updated."
-    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") msg=$(kv "line count check failed, CSV not updated")"
+  # 1. Nothing but the AssetIds may differ - otherwise leave the CSV alone
+  if ! problem=$(verify_writeback); then
+    $QUIET || err_console "Write-back check failed ($problem) - CSV NOT updated. Asset IDs of this run (line:id): $ids_list"
+    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "check failed: $problem; CSV not updated") ids_list=$(kv "$ids_list")"
     return 1
   fi
 
-  backup="${CSV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
-  local n=1 base=$backup
-  while [[ -e $backup ]]; do backup="${base}-$((n++))"; done
-  if ! cp -p "$CSV_FILE" "$backup"; then
-    $QUIET || err "Could not create backup $backup - CSV NOT updated."
-    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "backup failed, CSV not updated")"
-    return 1
-  fi
-
-  # Re-encode to the original encoding and write in place (keeps permissions)
+  # 2. Original encoding, BOM and line endings
   {
     printf '%s' "$SRC_BOM"
     if [[ $SRC_ENC == UTF-8 ]]; then cat "$OUT_FILE"
     else iconv -f UTF-8 -t "$SRC_ENC" "$OUT_FILE"; fi
-  } > "${OUT_FILE}.enc" && cat "${OUT_FILE}.enc" > "$CSV_FILE" \
-    && { $QUIET || ok_console "Wrote ${#NEW_ID[@]} Asset ID(s) to $CSV_FILE (backup: $backup)"
-         slog notice "event=csv_writeback status=ok file=$(kv "$CSV_FILE") backup=$(kv "$backup") ids=${#NEW_ID[@]}"; } \
-    || { $QUIET || err_console "Writing Asset IDs to $CSV_FILE failed - original kept in $backup"
-         slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") backup=$(kv "$backup") ids=${#NEW_ID[@]}"; }
+  } > "${OUT_FILE}.enc" || {
+    $QUIET || err_console "Could not encode the new content to $SRC_ENC - CSV NOT updated."
+    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") msg=$(kv "encoding to $SRC_ENC failed; CSV not updated") ids_list=$(kv "$ids_list")"
+    rm -f "${OUT_FILE}.enc"; return 1
+  }
+
+  # 3. Backup of the unchanged source
+  backup="${CSV_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+  local n=1 base=$backup
+  while [[ -e $backup ]]; do backup="${base}-$((n++))"; done
+  if ! cp -p "$CSV_FILE" "$backup"; then
+    $QUIET || err_console "Could not create backup $backup - CSV NOT updated."
+    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") ids=${#NEW_ID[@]} msg=$(kv "backup failed, CSV not updated") ids_list=$(kv "$ids_list")"
+    rm -f "${OUT_FILE}.enc"; return 1
+  fi
+
+  # 4. Write in place (keeps owner, permissions and inode) and 5. check the result on disk
+  if cat "${OUT_FILE}.enc" > "$CSV_FILE" && cmp -s "${OUT_FILE}.enc" "$CSV_FILE"; then
+    $QUIET || ok_console "Wrote ${#NEW_ID[@]} Asset ID(s) to $CSV_FILE - ${changed} line(s) changed, all other lines untouched (backup: $backup)"
+    slog notice "event=csv_writeback status=ok file=$(kv "$CSV_FILE") backup=$(kv "$backup") ids=${#NEW_ID[@]} lines_changed=${changed} lines_total=${#CSV_LINES[@]}"
+  elif cat "$backup" > "$CSV_FILE" && cmp -s "$backup" "$CSV_FILE"; then
+    $QUIET || err_console "Writing $CSV_FILE failed - original restored from $backup. Asset IDs of this run (line:id): $ids_list"
+    slog err "event=csv_writeback status=failed file=$(kv "$CSV_FILE") backup=$(kv "$backup") msg=$(kv "write failed, original restored from backup") ids_list=$(kv "$ids_list")"
+  else
+    $QUIET || err_console "Writing $CSV_FILE failed and the restore failed too - the original is in $backup"
+    slog crit "event=csv_writeback status=failed file=$(kv "$CSV_FILE") backup=$(kv "$backup") msg=$(kv "write and restore failed, original in backup") ids_list=$(kv "$ids_list")"
+  fi
   rm -f "${OUT_FILE}.enc"
 }
 
@@ -912,16 +1132,118 @@ trap cleanup EXIT
 trap 'say ""; INTERRUPTED=true; warn "Interrupted - saving Asset IDs created so far."; exit 130' INT TERM
 
 # -----------------------------------------------------------------------------
+# Categories: every category used in this file must exist in Graylog
+# (Security > Assets > Config). Missing ones are created before the import.
+# -----------------------------------------------------------------------------
+CAT_API="${API_PATH}/categories"
+
+# Prints the categories of one Category cell (and ASSET_CATEGORIES), one per line
+split_categories() {
+  local raw=$1 c
+  [[ -n $ASSET_CATEGORIES ]] && raw+="|${ASSET_CATEGORIES}"
+  IFS='|,' read -r -a cats <<<"$raw"
+  for c in ${cats[@]+"${cats[@]}"}; do c=$(trim "$c"); [[ -n $c ]] && printf '%s\n' "$c"; done
+}
+
+ensure_categories() {
+  local li line c existing quotes
+  local -a wanted=() missing=()
+  local -A want=() have=()
+  for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
+    line=${CSV_LINES[$li]}
+    [[ -z ${line//[[:space:]]/} ]] && continue
+    quotes=${line//[^\"]/}; (( ${#quotes} % 2 )) && continue   # broken rows are skipped later
+    parse_csv_line "$line"
+    while IFS= read -r c; do
+      [[ -n $c && -z ${want[$c]+x} ]] && { want[$c]=1; wanted+=("$c"); }
+    done < <(split_categories "$(col Category)")
+  done
+  (( ${#wanted[@]} > 0 )) || return 0
+
+  if $DRY_RUN; then
+    say "Categories used in this file (missing ones are created on a real run): ${wanted[*]}"
+    return 0
+  fi
+
+  # Existing categories. The list may come as ["a","b"] or as [{"id":..,"category":"a"}, ...]
+  api GET "${CAT_API}/all"
+  if [[ $HTTP != 200 ]]; then
+    api GET "${CAT_API}?page=1&per_page=1000&sort=category&direction=asc"
+  fi
+  if [[ $HTTP != 200 ]]; then
+    warn "Could not read the asset categories (HTTP $HTTP - $(api_msg)) - missing categories cannot be created; assets using them may fail."
+    return 0
+  fi
+  # Names from a plain list, or the "category" values of objects (never ids); also when the
+  # list is wrapped in an object such as {"categories": [...], "total": n}
+  while IFS= read -r existing; do
+    [[ -n $existing ]] && have[$existing]=1
+  done < <(jq -r '(if type == "array" then . elif type == "object" then ([.. | arrays] | add // []) else [] end)
+                  | .[] | if type == "string" then . elif type == "object" then (.category // empty) else empty end' \
+             <<<"$BODY" 2>/dev/null)
+
+  for c in "${wanted[@]}"; do [[ -n ${have[$c]+x} ]] || missing+=("$c"); done
+  (( ${#missing[@]} > 0 )) || { dbg "All ${#wanted[@]} categories of this file exist."; return 0; }
+
+  for c in "${missing[@]}"; do
+    api POST "$CAT_API" "$(jq -n --arg c "$c" '$c')"     # body: the name as a JSON string
+    case $HTTP in
+      200|201|204)
+        $QUIET || ok_console "Category '$c' created"
+        slog notice "event=category action=created status=ok category=$(kv "$c")" ;;
+      400|409)
+        if grep -qiE 'exist|duplicate|unique' <<<"$(api_msg)"; then
+          slog info "event=category action=exists status=ok category=$(kv "$c")"
+        else
+          warn "Could not create category '$c' (HTTP $HTTP - $(api_msg)) - assets using it may fail."
+          slog warning "event=category action=create_failed status=failed category=$(kv "$c") http=${HTTP}"
+        fi ;;
+      403)
+        warn "Not allowed to create category '$c' (HTTP 403) - the token user lacks the permission to manage asset categories; assets using it may fail."
+        slog warning "event=category action=create_failed status=failed category=$(kv "$c") http=403" ;;
+      *)
+        warn "Could not create category '$c' (HTTP $HTTP - $(api_msg)) - assets using it may fail."
+        slog warning "event=category action=create_failed status=failed category=$(kv "$c") http=${HTTP}" ;;
+    esac
+  done
+}
+ensure_categories
+
+# -----------------------------------------------------------------------------
 # Main loop
 # -----------------------------------------------------------------------------
 for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
   line=${CSV_LINES[$li]}
   line_no=$((li + 1))
   [[ -z ${line//[[:space:]]/} ]] && continue
+  # A cell with a line break (Alt+Enter in Excel) spreads one row over several lines.
+  # Such a row is skipped as a whole (with all its lines) - this script reads one row per line.
+  quotes=${line//[^\"]/}
+  if (( ${#quotes} % 2 )); then
+    first_li=$li
+    while (( ${#quotes} % 2 && li + 1 < ${#CSV_LINES[@]} )); do
+      ((li++)); rest=${CSV_LINES[$li]//[^\"]/}; quotes+=$rest
+    done
+    ((total++)); ((skipped++))
+    if (( ${#quotes} % 2 )); then   # never closed: only this line is broken
+      li=$first_li
+      report warning skipped "" "" "$line_no" "Line $line_no: unclosed quote (\") - row skipped. Fix the quoting of this line."
+    else
+      report warning skipped "" "" "$line_no" "Lines ${line_no}-$((li + 1)): a cell contains a line break (Alt+Enter in Excel) - row skipped. Remove the line break."
+    fi
+    continue
+  fi
+  parse_csv_line "$line"
+  # Rows that contain nothing but delimiters/spaces (";;;;" - Excel saves them for empty rows)
+  joined=$(printf '%s' "${FIELDS[@]}"); [[ -z $(trim "$joined") ]] && continue
   (( LIMIT > 0 && total >= LIMIT )) && break
   ((total++))
 
-  parse_csv_line "$line"
+  # Excel shows long numbers (inventory/serial numbers) as 2,42208E+10 and saves them that way
+  for v in "${FIELDS[@]}"; do
+    [[ $(trim "$v") =~ ^[0-9]+([.,][0-9]+)?[eE][+][0-9]+$ ]] && \
+      report warning data_check "$(col AssetName)" "" "$line_no" "Line $line_no: '$(trim "$v")' looks like a number Excel converted to scientific notation - format that column as Text in Excel and enter the value again."
+  done
 
   name=$(col AssetName)
   [[ -z $name ]] && { report warning skipped "" "" "$line_no" "Line $line_no: empty AssetName - skipped."; ((skipped++)); continue; }
@@ -951,6 +1273,27 @@ for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
     fi
   done
   ip=${ips[0]:-}
+
+  # Every asset needs an IP address or a hostname (besides its name)
+  if (( ${#ips[@]} == 0 && ${#hostnames[@]} == 0 )); then
+    report warning skipped "$name" "$asset_id" "$line_no" "Line $line_no: $name has neither a valid IpAddress nor a HostName - skipped."
+    ((skipped++)); continue
+  fi
+
+  # MAC addresses (optional column): one or several per cell
+  split_list "$(col MacAddress)"; macs=(${SPLIT[@]+"${SPLIT[@]}"})
+  # Group memberships (optional column MemberOf): separated by | ; or , - spaces belong to the name
+  IFS='|;,' read -r -a member_of <<<"$(col MemberOf)"
+  groups=(); for v in ${member_of[@]+"${member_of[@]}"}; do v=$(trim "$v"); [[ -n $v ]] && groups+=("$v"); done
+
+  # Custom fields: every column without a fixed place, as name/value pairs
+  cf_args=()
+  for j in "${!CF_IDX[@]}"; do
+    v=$(trim "${FIELDS[${CF_IDX[$j]}]:-}")
+    [[ ${CF_NAME[$j]} == last_scan ]] && v=$(to_iso_date "$v")
+    cf_args+=("${CF_NAME[$j]}" "$v")
+  done
+
   serial=$(col SerialNumber)
   inv=$(col InventoryNumber)
   role=$(col ComputerRole)
@@ -995,27 +1338,20 @@ for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
     --arg owner       "$(col Owner)" \
     --argjson ips       "$(json_array ${ips[@]+"${ips[@]}"})" \
     --argjson hostnames "$(json_array ${hostnames[@]+"${hostnames[@]}"})" \
+    --argjson macs      "$(json_array ${macs[@]+"${macs[@]}"})" \
+    --argjson groups    "$(json_array ${groups[@]+"${groups[@]}"})" \
+    --arg description "$(col Description)" \
+    --arg dn          "$(col DN)" \
     --argjson withcf  "$WITH_CUSTOM_FIELDS" \
-    --argjson withgeo "$WITH_GEO" \
-    --arg inv   "$inv" \
-    --arg sn    "$serial" \
-    --arg os    "$(col OperatingSystem)" \
-    --arg st    "$(col Status)" \
-    --arg ou    "$(col OrganizationalUnit)" \
-    --arg cc    "$(col CostCenter)" \
-    --arg site  "$(col Site)" \
-    --arg scan  "$(to_iso_date "$(col LastScan)")" \
-    --arg mtype "$(col MachineType)" \
-    --arg role  "$role" \
+    --argjson managed "$MANAGED_JSON" \
     --arg ciso  "$(col CountryCode)" \
     --arg cname "$(col Country)" \
     --arg city  "$(col City)" \
-    --arg lat   "$(col Latitude)" \
-    --arg lon   "$(col Longitude)" \
+    --arg lat   "$(col Latitude | tr ',' '.')" \
+    --arg lon   "$(col Longitude | tr ',' '.')" \
     --arg reg   "$(col Region)" \
     --arg tz    "$(col TimeZone)" \
     '
-    def sf($k; $v): if $v == "" then {} else {($k): {type: "STRING", values: [$v]}} end;
     {
       name:     $name,
       priority: $prio,
@@ -1026,22 +1362,19 @@ for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
         owner:         $owner,
         ip_addresses:  $ips,
         hostnames:     $hostnames,
-        mac_addresses: []
+        mac_addresses: $macs
       }
     }
+    | if $description != "" then .details.description = $description else . end
+    | if ($groups | length) > 0 then .details.member_of = $groups else . end
+    | if $dn != "" then .dn = $dn else . end
     | if $withcf then .details.custom_fields = (
-          sf("inventory_number";   $inv)
-        + sf("serial_number";      $sn)
-        + sf("operating_system";   $os)
-        + sf("status";             $st)
-        + sf("organizational_unit";$ou)
-        + sf("cost_center";        $cc)
-        + sf("site";               $site)
-        + sf("last_scan";          $scan)
-        + sf("machine_type";       $mtype)
-        + sf("computer_role";      $role)
+          $ARGS.positional as $a
+          | [ range(0; $a | length; 2) | select($a[. + 1] != "")
+              | { ($a[.]): {type: "STRING", values: [$a[. + 1]]} } ]
+          | add // {}
       ) else . end
-    | if $withgeo and ($lat != "" or $city != "" or $ciso != "") then .details.geo_info = {
+    | if $managed.geo and ([$lat, $city, $ciso, $cname, $reg, $tz] | any(. != "")) then .details.geo_info = {
           city_name:        $city,
           country_iso_code: $ciso,
           country_name:     $cname,
@@ -1050,7 +1383,7 @@ for (( li=1; li<${#CSV_LINES[@]}; li++ )); do
           latitude:         ($lat | tonumber? // null),
           longitude:        ($lon | tonumber? // null)
       } else . end
-    ') || { report err failed "$name" "$asset_id" "$line_no" "Line $line_no: could not build JSON for '$name'."; ((failed++)); continue; }
+    ' --args ${cf_args[@]+"${cf_args[@]}"}) || { report err failed "$name" "$asset_id" "$line_no" "Line $line_no: could not build JSON for '$name'."; ((failed++)); continue; }
 
   if $DRY_RUN; then
     if [[ -n $asset_id ]]; then action="UPDATE id=$asset_id"; else action="CREATE"; fi

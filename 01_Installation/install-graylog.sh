@@ -81,7 +81,7 @@ readonly GRAYLOG_COLLECTOR_FLEET_WINDOWS="Evaluation: Windows Hosts"
 # Lifetime of the enrollment token shipped with the Windows package (ISO-8601 duration)
 readonly GRAYLOG_COLLECTOR_WINDOWS_TOKEN_TTL="P30D"
 
-# Asset import (Import-Assets, every five minutes once Graylog Security is licensed). The
+# Asset import (Import-Assets, every 15 minutes once Graylog Security is licensed). The
 # service account gets the asset permissions; asset:read and graylog_security:read are part
 # of every asset access (same as Graylog's built-in "Asset Manager" role), and the script reads
 # assets to find the ones it updates. system:read lets the script's connection check
@@ -1984,7 +1984,7 @@ configure_security () {
         <<<"${definitions}" 2>/dev/null)
 }
 
-# Runs Import-Assets once to check URL, token and permissions, then schedules it every five
+# Runs Import-Assets once to check URL, token and permissions, then schedules it every 15
 # minutes. Called once Graylog Security is licensed: before, the asset API does not exist.
 schedule_asset_import () {
     local script=${GRAYLOG_ASSET_IMPORT_SCRIPT} rc=0
@@ -2008,11 +2008,11 @@ schedule_asset_import () {
     printf '%s\n' "# Graylog asset import from ${GRAYLOG_PATH}/assetdata, set up by the Graylog installer" \
         "SHELL=/bin/bash" \
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin" \
-        "*/5 * * * * root ${script} -q" \
+        "*/15 * * * * root ${script} -q" \
         | sudo tee "${GRAYLOG_ASSET_IMPORT_CRON}" >/dev/null \
         && sudo chown root:root "${GRAYLOG_ASSET_IMPORT_CRON}" && sudo chmod 0644 "${GRAYLOG_ASSET_IMPORT_CRON}" \
         || { fail "COULD NOT CREATE ${GRAYLOG_ASSET_IMPORT_CRON}"; return 1; }
-    log info "ASSET IMPORT SCHEDULED EVERY FIVE MINUTES (${GRAYLOG_ASSET_IMPORT_CRON})"
+    log info "ASSET IMPORT SCHEDULED EVERY 15 MINUTES (${GRAYLOG_ASSET_IMPORT_CRON})"
 }
 
 finish_post_installation () {
