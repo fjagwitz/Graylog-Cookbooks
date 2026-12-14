@@ -1,46 +1,151 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
-# This Script updates solely the Graylog Containers, not any of the others such as MongoDB or Opensearch
+# Updates only the Graylog containers (not MongoDB, data nodes or others) to the
+# latest image of the configured version, one node after another.
 #
-# Usage: 
-# Update-GraylogContainers
+# Usage:
+#   Update-GraylogContainers
 
-sudo date >/dev/null
+set -o nounset
+set -o pipefail
 
-read -p "[INPUT] - MOVING FORWARD WILL RESTART THE STACK [yes/no]: " CONSENT
-CONSENT=${CONSENT:-yes}
+readonly GRAYLOG_PATH="/opt/graylog"
+readonly COMPOSE_FILE="${GRAYLOG_PATH}/docker-compose.yaml"
+readonly LOG_TAG="GRAYLOG-HELPER"
+readonly RUN_BY="${SUDO_USER:-${USER:-system}}"
+readonly SCRIPT_NAME="${0##*/}"
+CLEANUP_PATHS=()
 
-if [[ ${CONSENT} != "yes" ]]
-then
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, EXIT " | logger -p user.info -e -t GRAYLOG-HELPER
-    echo "[INFO] - SCRIPT EXECUTION INTERRUPTED, EXIT "
-    exit
-fi 
-
-GRAYLOG_PATH="/opt/graylog"
-COMPOSE_FILE=${GRAYLOG_PATH}/docker-compose.yaml
-
-echo "[INFO] - UPDATE CONTAINER IMAGES " | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - UPDATE CONTAINER IMAGES " 
-
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml pull 2>/dev/null >/dev/null
-
-echo "[INFO] - UPDATE CONTAINER GRAYLOG1 " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down graylog1 2>/dev/null >/dev/null
-wait
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d graylog1 2>/dev/null >/dev/null
-
-echo "[INFO] - UPDATE CONTAINER GRAYLOG2 " | logger -p user.info -e -t GRAYLOG-HELPER
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml down graylog2 2>/dev/null >/dev/null
-wait
-sudo docker compose -f ${GRAYLOG_PATH}/docker-compose.yaml up -d graylog2 2>/dev/null >/dev/null
-
-while [[ $(curl -s http://localhost/api/system/lbstatus) != "ALIVE" ]]
+# log PRIORITY MESSAGE... - syslog, tagged with script and function chain:
+#   journalctl -t GRAYLOG-HELPER          all helper script runs
+#   journalctl -t GRAYLOG-HELPER -p err   failures only
+log () {
+    local priority=${1} context="" i
+    shift
+    for (( i = 1; i < ${#FUNCNAME[@]}; i++ ))
     do
-    sleep 10s
-done
+        case ${FUNCNAME[i]} in
+            log|info|warn|die|main) ;;
+            *) context="${FUNCNAME[i]}${context:+>${context}}" ;;
+        esac
+    done
+    logger -p "user.${priority}" -t "${LOG_TAG}" -- "[${SCRIPT_NAME}${context:+:${context}}] $*" 2>/dev/null
+    return 0
+}
+info () { echo "[INFO] - $*"; log info "$@"; }
+warn () { echo "[WARN] - $*" >&2; log warning "$@"; }
+die ()  { echo "[ERROR] - $*" >&2; log err "$@"; exit 1; }
 
-echo "[INFO] - GRAYLOG CONTAINERS SUCCESFULLY UPDATED BY ${USER^^}" | logger -p user.info -e -t GRAYLOG-HELPER
-echo "[INFO] - GRAYLOG CONTAINERS SUCCESFULLY UPDATED BY ${USER^^}" 
+# compose ARGS... - docker compose for the stack; every call is logged with its result
+compose () {
+    local rc=0
+    sudo docker compose -f "${COMPOSE_FILE}" "$@" || rc=$?
+    if (( rc == 0 ))
+    then
+        log debug "docker compose $* - SUCCESS"
+    else
+        log err "docker compose $* - FAILED (RC ${rc})"
+    fi
+    return "${rc}"
+}
 
-exit
+# Final result of every run, also on unexpected exits; removes temporary paths
+on_exit () {
+    local rc=$?
+    (( ${#CLEANUP_PATHS[@]} == 0 )) || sudo rm -rf -- "${CLEANUP_PATHS[@]}" 2>/dev/null
+    if (( rc == 0 ))
+    then
+        log info "FINISHED SUCCESSFULLY (RUN BY ${RUN_BY})"
+    else
+        log err "FINISHED WITH ERROR (EXIT CODE ${rc}, RUN BY ${RUN_BY})"
+    fi
+}
+trap on_exit EXIT
+
+# graylog_alive SERVICE - is Graylog in this container up? Reads the container's health status
+# (the Graylog image checks its API every 10 seconds), so nothing runs inside the container.
+# Only without a health check: ask the API inside the container, with stdin from /dev/null
+# ("docker compose exec" forwards stdin and can otherwise wait for it) and a hard time limit.
+# Called while waiting: "not up yet" is expected and only logged as debug.
+graylog_alive () {
+    local container health answer=""
+
+    container=$(sudo docker compose -f "${COMPOSE_FILE}" ps -q "${1}" </dev/null 2>/dev/null)
+    if [[ -z ${container} ]]
+    then
+        log debug "${1^^}: NO RUNNING CONTAINER YET"
+        return 1
+    fi
+    health=$(sudo docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${container}" </dev/null 2>/dev/null)
+
+    case ${health} in
+        healthy)
+            log info "${1^^} IS UP (CONTAINER HEALTHY)"
+            return 0 ;;
+        "")
+            answer=$(sudo timeout 15 docker compose -f "${COMPOSE_FILE}" exec -T "${1}" \
+                curl -s --max-time 5 http://localhost:9000/api/system/lbstatus </dev/null 2>/dev/null)
+            if [[ ${answer} == "ALIVE" ]]
+            then
+                log info "${1^^} IS UP (LBSTATUS ALIVE)"
+                return 0
+            fi
+            log debug "${1^^} IS NOT UP YET (LBSTATUS: ${answer:-no answer})" ;;
+        *)
+            log debug "${1^^} IS NOT UP YET (CONTAINER ${health^^})" ;;
+    esac
+    return 1
+}
+
+# wait_for_graylog SERVICE - waits until Graylog is up, at most WAIT_ATTEMPTS x WAIT_INTERVAL
+# seconds in total (a deadline, however long single checks take); reports progress once a
+# minute; returns 1 on timeout
+wait_for_graylog () {
+    local max=$(( WAIT_ATTEMPTS * WAIT_INTERVAL )) start=${SECONDS} next_report=60
+
+    info "WAIT FOR ${1^^} TO COME UP (UP TO $(( max / 60 )) MINUTES)"
+    while (( SECONDS - start < max ))
+    do
+        graylog_alive "${1}" && return 0
+        sleep "${WAIT_INTERVAL}"
+        if (( SECONDS - start >= next_report ))
+        then
+            info "STILL WAITING FOR ${1^^} ($(( (SECONDS - start) / 60 )) MIN)"
+            next_report=$(( next_report + 60 ))
+        fi
+    done
+    return 1
+}
+readonly WAIT_ATTEMPTS=60 WAIT_INTERVAL=10   # 10 minutes per node
+
+main () {
+    local consent node
+    local -a graylog_nodes
+
+    log info "STARTED BY ${RUN_BY}${*:+ (ARGUMENTS: $*)}"
+
+    sudo -v || die "THIS SCRIPT NEEDS SUDO RIGHTS"
+    [[ -f ${COMPOSE_FILE} ]] || die "GRAYLOG STACK NOT FOUND IN ${GRAYLOG_PATH}"
+
+    read -rp "[INPUT] - MOVING FORWARD WILL RESTART THE GRAYLOG CONTAINERS [yes]: " consent
+    [[ ${consent:-yes} == "yes" ]] || { info "SCRIPT EXECUTION INTERRUPTED, NOTHING CHANGED"; exit 0; }
+
+    mapfile -t graylog_nodes < <(compose config --services 2>/dev/null | grep -E '^graylog[0-9]+$')
+    (( ${#graylog_nodes[@]} > 0 )) || die "COULD NOT READ THE SERVICES FROM ${COMPOSE_FILE}"
+
+    info "PULL GRAYLOG IMAGES"
+    compose pull --quiet "${graylog_nodes[@]}" || die "COULD NOT PULL THE GRAYLOG IMAGES"
+
+    # One node at a time: the other one keeps processing; 'up' recreates only if the image changed
+    for node in "${graylog_nodes[@]}"
+    do
+        info "UPDATE CONTAINER ${node^^}"
+        compose up -d --no-deps "${node}" >/dev/null 2>&1 || die "COULD NOT UPDATE ${node^^}"
+        wait_for_graylog "${node}" \
+            || die "${node^^} DID NOT COME BACK WITHIN $(( WAIT_ATTEMPTS * WAIT_INTERVAL / 60 )) MINUTES, STOPPING THE UPDATE"
+    done
+
+    info "GRAYLOG CONTAINERS SUCCESSFULLY UPDATED BY ${RUN_BY^^}"
+}
+
+main "$@"

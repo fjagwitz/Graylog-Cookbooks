@@ -53,6 +53,18 @@ server {
     proxy_set_header X-Graylog-Server-URL https://$server_name/;
   }
  
+  # Graylog Collector control channel (OpAMP over HTTP or WebSocket)
+  location /v1/opamp {
+    proxy_pass http://graylog-default;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+
   location /grafana {
     proxy_pass http://grafana-default;
     proxy_set_header Host $http_host;

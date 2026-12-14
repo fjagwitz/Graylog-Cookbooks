@@ -139,4 +139,5 @@ server {
     listen 13302;
     proxy_pass graylog-forwarder-configuration;
 }
+
 # ADDITIONAL SERVER ENTRY

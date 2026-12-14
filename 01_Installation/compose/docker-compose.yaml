@@ -226,6 +226,12 @@ services:
     environment: 
       - "GRAYLOG_IS_LEADER=true"
       - "GRAYLOG_HTTP_PUBLISH_URI=http://graylog1:9000"
+    ports:
+      # Graylog Collector Ingest (OTLP/HTTP with mutual TLS, TCP only). Published here and
+      # not through nginx1: Graylog takes the message source from the TCP connection and
+      # supports neither the PROXY protocol nor forwarded-for headers on this input, so
+      # behind nginx every collector message would show the nginx1 container as source.
+      - 14401:14401
     volumes:
       - "graylog-journal-01:/usr/share/graylog/data/journal"
       # only required if you want to store archives in a local folder; make sure the "archives" folder has 1100:1100 permissions on the host; don't use in Cloud Environments but work with s3 Backend instead
