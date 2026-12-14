@@ -82,13 +82,14 @@ readonly GRAYLOG_COLLECTOR_FLEET_WINDOWS="Evaluation: Windows Hosts"
 readonly GRAYLOG_COLLECTOR_WINDOWS_TOKEN_TTL="P30D"
 
 # Asset import (Import-Assets, every five minutes once Graylog Security is licensed). The
-# service account gets exactly the asset permissions; asset:read and graylog_security:read
-# are part of every asset access (same as Graylog's built-in "Asset Manager" role), and the
-# script reads assets to find the ones it updates.
+# service account gets the asset permissions; asset:read and graylog_security:read are part
+# of every asset access (same as Graylog's built-in "Asset Manager" role), and the script reads
+# assets to find the ones it updates. system:read lets the script's connection check
+# (GET /api/system) succeed; it only shows basic cluster information.
 readonly GRAYLOG_ASSET_IMPORT_SCRIPT="${GRAYLOG_PATH}/scripts/Import-Assets"
 readonly GRAYLOG_ASSET_IMPORT_USER="graylog-asset-import"
 readonly GRAYLOG_ASSET_IMPORT_ROLE="Evaluation Asset Importer"
-readonly GRAYLOG_ASSET_IMPORT_PERMISSIONS=(asset:create asset:edit asset:delete asset:read graylog_security:read)
+readonly GRAYLOG_ASSET_IMPORT_PERMISSIONS=(asset:create asset:edit asset:delete asset:read graylog_security:read system:read)
 readonly GRAYLOG_ASSET_IMPORT_TOKEN_DAYS=730
 readonly GRAYLOG_ASSET_IMPORT_CRON="/etc/cron.d/graylog-import-assets"
 readonly GRAYLOG_ASSET_DATA="${GRAYLOG_PATH}/assetdata"
@@ -1995,12 +1996,12 @@ schedule_asset_import () {
         return 1
     fi
 
-    # Test run: the script logs itself with tag graylog-asset-import
+    # Test run: the script logs itself with tag GRAYLOG-HELPER (like all helper scripts)
     sudo "${script}" -q >>"${LOG_FILE}" 2>&1 || rc=$?
     case ${rc} in
         0) log info "IMPORT-ASSETS TEST RUN SUCCESSFUL" ;;
-        2) log warning "IMPORT-ASSETS TEST RUN: SOME ASSETS OR FILES FAILED (CHECK: journalctl -t graylog-asset-import)" ;;
-        *) fail "IMPORT-ASSETS TEST RUN FAILED (EXIT CODE ${rc}, CHECK: journalctl -t graylog-asset-import), ASSET IMPORT NOT SCHEDULED"
+        2) log warning "IMPORT-ASSETS TEST RUN: SOME ASSETS OR FILES FAILED (CHECK: journalctl -t GRAYLOG-HELPER)" ;;
+        *) fail "IMPORT-ASSETS TEST RUN FAILED (EXIT CODE ${rc}, CHECK: journalctl -t GRAYLOG-HELPER), ASSET IMPORT NOT SCHEDULED"
            return 1 ;;
     esac
 

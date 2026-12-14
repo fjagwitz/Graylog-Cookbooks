@@ -159,13 +159,13 @@ The folder `/opt/graylog/scripts` is added to the `PATH` of all users:
 
 The installer prepares **Import-Assets** completely:
 
-- a role **Evaluation Asset Importer** with only `asset:create`, `asset:edit`, `asset:delete`, plus `asset:read` and `graylog_security:read`, which every asset access needs (the script also reads assets to find the ones to update)
+- a role **Evaluation Asset Importer** with `asset:create`, `asset:edit`, `asset:delete`, plus `asset:read` and `graylog_security:read`, which every asset access needs (the script also reads assets to find the ones to update), and `system:read` for the script's connection check (`GET /api/system`, basic cluster information only)
 - a Graylog service account **graylog-asset-import** with only this role; it is used solely through an API token (valid 730 days)
 - `CFG_GRAYLOG_URL` (`http://localhost`: the script runs on the Graylog host and uses the local nginx) and `CFG_GRAYLOG_TOKEN` (the service account's token) written into the script, which is `root:root 0700` because it contains the token
 
 The asset data folder contains **example_assets_import.txt**: rename it to `.csv` to import its example assets. Lines starting with `#` (also `"#` as written by spreadsheet programs) and blank lines are ignored by the import. When the script writes the Asset IDs back, it changes nothing but the AssetId values: it checks the new content against the original before writing, keeps a backup (`<file>.bak.<timestamp>`, the newest 3 are kept) and restores it automatically if writing fails.
 
-Once the **Security license** is active, the post-installation runs the script once as a test and then schedules it every five minutes (`/etc/cron.d/graylog-import-assets`). Before that the asset API does not exist. Logs: `journalctl -t graylog-asset-import`.
+Once the **Security license** is active, the post-installation runs the script once as a test and then schedules it every five minutes (`/etc/cron.d/graylog-import-assets`). Before that the asset API does not exist. Logs: `journalctl -t GRAYLOG-HELPER`, like all helper scripts.
 
 ## Troubleshooting
 

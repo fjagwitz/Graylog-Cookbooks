@@ -1,5 +1,3 @@
-# FOR TESTING, RENAME THIS FILE TO *.csv
-#
 "AssetName","HostName","InventoryNumber","SerialNumber","OperatingSystem","Priority","Category","Status","Owner","OrganizationalUnit","CostCenter","Site","IpAddress","LastScan","MachineType","ComputerRole","CountryCode","Country","City","Latitude","Longitude","Region","TimeZone"
 "WIN198101","WIN198101.demo.io","24220800097","SN24220800097","Microsoft Windows Server 2022","Critical","approved_dns_server,windows_dns","Aktiv","Susan Anderson","IT","Global","Krefeld","172.16.198.101","12.08.2024 20:37:16","Virtual Machine","Domain Controller, DNS Server","DE","Federal Republic of Germany","Düsseldorf","51.2277411","6.7734556","Europe - Western Europe","Europe/Berlin"
 "WIN198102","WIN198102.demo.io","42204814174","SN42204814174","Microsoft Windows Server 2022","Critical","approved_dns_server,windows_dns","Aktiv","Mark Brown","IT","Global","Krefeld","172.16.198.102","12.08.2024 17:42:13","Virtual Machine","Domain Controller, DNS Server","DE","Federal Republic of Germany","Düsseldorf","51.2277411","6.7734556","Europe - Western Europe","Europe/Berlin"

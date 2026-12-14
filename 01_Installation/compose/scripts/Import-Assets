@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# graylog_import_assets.sh   (installed as /opt/graylog/scripts/graylog_import_assets.sh)
+# Import-Assets   (installed as /opt/graylog/scripts/Import-Assets)
 #
 # Imports machine assets from CSV files into Graylog Security via the REST
 # API and keeps them in sync. Designed to run unattended as root every
@@ -13,7 +13,7 @@
 # SECURITY
 #   This file contains the Graylog API token. It must be owned by root and
 #   have mode 0700 - the script refuses to run otherwise:
-#     chown root:root graylog_import_assets.sh && chmod 700 graylog_import_assets.sh
+#     chown root:root Import-Assets && chmod 700 Import-Assets
 #   Its folder and every folder above it must be owned by root and must not
 #   be writable by group/others (otherwise the script could be replaced and
 #   would then run as root) - also enforced.
@@ -23,8 +23,8 @@
 #   that are world-writable or symlinks are skipped.
 #
 # MODES
-#   graylog_import_assets.sh [options]            all *.csv files in ASSET_DIR
-#   graylog_import_assets.sh [options] file.csv   a single file
+#   Import-Assets [options]            all *.csv files in ASSET_DIR
+#   Import-Assets [options] file.csv   a single file
 #
 #   Folder mode skips files modified less than MIN_FILE_AGE seconds ago
 #   (upload in progress) and hidden files/folders. Only one run at a time:
@@ -81,7 +81,7 @@
 #   From the CSV column "Category"; several values separated by "|" or ",".
 #   Categories must exist under Security > Assets > Config.
 #
-# Logging (syslog via logger, key=value):
+# Logging (syslog via logger, tag GRAYLOG-HELPER, key=value):
 #   event=batch_start / batch_summary   one per run over ASSET_DIR
 #   event=start / summary               one per CSV file
 #   event=asset action=created|updated|unchanged|linked|skipped|...
@@ -109,13 +109,14 @@ fi
 # CONFIGURATION - edit here. Keep this file root:root, mode 0700.
 # (Values from the environment override these, e.g. for a test run.)
 # =============================================================================
-CFG_GRAYLOG_URL="https://graylog.example.com"   # port only if needed
+CFG_GRAYLOG_URL="http://localhost"               # port only if needed
 CFG_GRAYLOG_TOKEN="CHANGE_ME"                     # System > Users > Edit tokens
 CFG_ASSET_DIR="/opt/graylog/assetdata"
 CFG_RECURSIVE=true            # also process CSV files in subfolders
 CFG_MIN_FILE_AGE=60           # seconds; skip files changed more recently
 CFG_KEEP_BACKUPS=3            # .bak files kept per CSV (0 = keep all)
 CFG_INSECURE=false            # true = accept self-signed TLS certificates
+CFG_LOG_TAG="GRAYLOG-HELPER"  # syslog tag (program name) of all messages
 CFG_SYSLOG_FACILITY="user"    # e.g. local0
 CFG_SYSLOG_SERVER=""          # empty = local syslog; or host of a syslog input
 CFG_SYSLOG_PORT=514
@@ -150,7 +151,7 @@ QUIET=false
 USE_SYSLOG=true
 CSV_FILE=""
 
-LOG_TAG="${LOG_TAG:-graylog-asset-import}"
+LOG_TAG="${LOG_TAG:-$CFG_LOG_TAG}"
 BATCH_ID="${GAI_BATCH_ID:-}"      # set by the parent run in folder mode
 IS_CHILD="${GAI_CHILD:-false}"
 SYSLOG_FACILITY="${SYSLOG_FACILITY:-$CFG_SYSLOG_FACILITY}"
